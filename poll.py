@@ -14,9 +14,14 @@ needs.
 
 import json
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import kodi
+
+# 180px tall is ~2x the rendered thumbnail on a HiDPI bar. Kodi hands out art URLs
+# with Format=original, which on this library is a 249KB poster; appending maxHeight
+# gets the same image at 23KB and Jellyfin caches the scaled copy. Verified 2026-08-13.
+POSTER_MAX_HEIGHT = 180
 
 # Kodi reports -1 for "not applicable" on season/episode rather than omitting
 # them, and 0 for an unknown year, so both need a sentinel check rather than a
@@ -46,6 +51,49 @@ def _source(file_url):
     # netloc can carry user:pass@; hostname/port drop it along with the query.
     host = parts.hostname or ""
     return "%s:%d" % (host, parts.port) if parts.port else host
+
+
+def _poster(item):
+    """Playable http(s) poster URL, or "" when there is nothing usable.
+
+    Kodi wraps every art path in its own `image://` proxy with the real location
+    percent-encoded inside, e.g.
+        image://http%3a%2f%2fhost%2fItems%2f<id>%2fImages%2fPrimary%2f0/
+    so it has to be unwrapped before anything but Kodi can fetch it.
+
+    `poster` is preferred over `thumb`: for an episode Kodi's `poster` is the SERIES
+    poster while `thumb` is a still from that episode, and a series poster is what
+    "poster artwork" means for TV — tall, recognisable, the same all season.
+
+    Only http(s) survives. A Kodi playing local files reports art as `/storage/...`,
+    `smb://` or a bare `DefaultVideo.png`, none of which QML's Image can load over
+    the network; those return "" and the panel shows no thumbnail rather than a
+    broken one.
+
+    No credential is attached, and none is present to begin with: Kodi's Jellyfin art
+    URLs carry `Tag=` (a content hash) but not the `ApiKey=` that the *stream* URL
+    does. That is why this can be handed straight to QML while `file` cannot.
+    """
+    art = item.get("art") or {}
+    raw = art.get("poster") or art.get("thumb") or item.get("thumbnail") or ""
+    url = str(raw)
+
+    if url.startswith("image://"):
+        url = url[len("image://"):]
+    # Trailing slash is Kodi's, added outside the encoding — strip before decoding
+    # or it becomes part of the query string.
+    url = unquote(url.rstrip("/"))
+
+    if not url.lower().startswith(("http://", "https://")):
+        return ""
+
+    # Jellyfin's image route honours maxHeight even alongside Format=original.
+    # Guarded on the route so a non-Jellyfin source is left exactly as Kodi gave it.
+    if "/Images/" in url:
+        sep = "&" if "?" in url else "?"
+        url = "%s%smaxHeight=%d" % (url, sep, POSTER_MAX_HEIGHT)
+
+    return url
 
 
 def _subtitle(item):
@@ -82,7 +130,7 @@ def describe(ctl, player):
                 "playerid": pid,
                 "properties": [
                     "title", "showtitle", "season", "episode", "year",
-                    "artist", "album", "file",
+                    "artist", "album", "file", "art", "thumbnail",
                 ],
             },
             timeout=kodi.POLL_TIMEOUT,
@@ -116,6 +164,7 @@ def describe(ctl, player):
         # paused and must not render as such.
         "paused": int(props.get("speed") or 0) == 0,
         "source": _source(item.get("file")),
+        "poster_url": _poster(item),
     }
 
 

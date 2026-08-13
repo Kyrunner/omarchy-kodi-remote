@@ -77,6 +77,36 @@ chmod 600 ~/.config/omarchy-kodi/config.json
 omarchy-plugin-enable ky.kodi-remote
 ```
 
+## Poster artwork
+
+Each player shows a poster: Kodi's `art.poster`, which for an episode is the **series** poster —
+tall, recognisable, the same all season — falling back to `art.thumb` and then `thumbnail`.
+
+Kodi wraps every art path in its own proxy scheme with the real location percent-encoded inside:
+
+```
+image://http%3a%2f%2fhost%2fItems%2f<id>%2fImages%2fPrimary%2f0%3fFormat%3doriginal/
+```
+
+so `_poster()` strips the `image://` prefix and Kodi's trailing slash, decodes what remains, and
+keeps only `http(s)` results. That last guard matters: a Kodi with a local library reports art as
+`/storage/…`, `smb://` or a bare `DefaultVideo.png`, none of which QML's `Image` can fetch — those
+yield no thumbnail rather than a broken one.
+
+`maxHeight=180` is appended, guarded on the `/Images/` route so a non-Jellyfin source passes through
+untouched. Kodi hands out `Format=original`, which on this library is a 249KB poster; the same image
+with `maxHeight` is 23KB.
+
+**No credential is attached, and none is present to begin with.** Kodi's Jellyfin art URLs carry
+`Tag=` (a content hash) but not the `ApiKey=` that the *stream* URL does. That asymmetry is the whole
+reason the poster can be handed to QML while `file` cannot.
+
+> **Editing `Panel.qml` requires `omarchy-restart-shell`.** Plugin hot-reload picks up `backend.sh`
+> and the Python helpers but keeps serving a cached compile of the QML — the edit appears to do
+> nothing, and errors report against line numbers from the old file. Do not gate the poster's
+> `visible` on `status === Image.Ready` either: an Image that starts invisible at zero layout width
+> is never driven to load, so the status it waits for never arrives.
+
 ## Verified behaviour on this hardware
 
 Kodi 21.3 (Amlogic), library served entirely through `plugin.video.jellyfin`. Tested 2026-08-13:

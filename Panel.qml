@@ -239,10 +239,35 @@ Panel {
 
           Repeater {
             model: kodi.players
-            delegate: ColumnLayout {
+            delegate: RowLayout {
               required property var modelData
               Layout.fillWidth: true
-              spacing: Style.space(3)
+              spacing: Style.space(10)
+
+              // Series poster for episodes, the item's own for films — chosen and
+              // unwrapped by the backend, since the URL arrives inside Kodi's
+              // `image://` proxy. Empty for local-file libraries, whose art paths QML
+              // cannot fetch; the thumbnail is simply absent then.
+              //
+              // Do NOT gate `visible` on `status === Image.Ready`: an Image that
+              // starts invisible at zero layout width is never driven to load, so the
+              // status it waits for never arrives and the poster silently never
+              // appears, with nothing in the logs.
+              Image {
+                Layout.alignment: Qt.AlignTop
+                visible: !!modelData.poster_url
+                source: modelData.poster_url || ""
+                sourceSize.width: Style.space(120)  // 2x the slot: stays crisp on HiDPI
+                Layout.preferredWidth: Style.space(60)
+                Layout.preferredHeight: Style.space(90)   // posters are 2:3
+                fillMode: Image.PreserveAspectFit
+                smooth: true
+                asynchronous: true                  // never let a slow server stall the panel
+              }
+
+              ColumnLayout {
+                Layout.fillWidth: true
+                spacing: Style.space(3)
 
               Text {
                 Layout.fillWidth: true
@@ -301,6 +326,7 @@ Panel {
                 color: root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
+              }
               }
             }
           }
