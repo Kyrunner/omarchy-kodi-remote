@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "ky.kodi-remote",
+  "name": "Kodi Remote",
+  "version": "0.2.0",
+  "author": "Kyrunner",
+  "license": "MIT",
+  "description": "What is playing on Kodi, with transport, seek and volume control. Hidden while nothing is playing.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Kodi",
+    "description": "Shows what Kodi is playing — title, show/episode, live progress and remaining time — with play/pause, skip, stop, 30s seek and volume. Hidden while nothing is playing; a fault stays visible and worded.",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 5,
+      "hideWhenIdle": true
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 2,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 5
+      },
+      {
+        "key": "hideWhenIdle",
+        "type": "boolean",
+        "label": "Hide from the bar when nothing is playing",
+        "defaultValue": true
+      }
+    ]
+  }
+}
