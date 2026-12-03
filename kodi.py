@@ -11,15 +11,23 @@ for every other user on the box.
 """
 
 import base64
+import http.client
+import ipaddress
 import json
 import os
+import socket
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # Short on purpose: a sleeping Kodi must not wedge the widget's poll. The bar
 # polls every few seconds, so a long timeout would stack requests.
 POLL_TIMEOUT = 4.0
 COMMAND_TIMEOUT = 8.0
+
+# A JSON-RPC reply is a few hundred bytes to a few KB; refuse anything larger
+# before parsing so a hostile endpoint cannot exhaust memory.
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 CONFIG_PATH = os.environ.get(
     "OMARCHY_KODI_CONFIG", os.path.expanduser("~/.config/omarchy-kodi/config.json")
@@ -36,6 +44,132 @@ class Unreachable(Exception):
 
 class AuthFailed(Exception):
     """Kodi answered, and refused the credentials."""
+
+
+class EndpointRefused(Exception):
+    """The endpoint is not one credentials may be sent to, or its reply is not
+    one we will parse."""
+
+
+# Loopback, RFC 1918, link-local, carrier-grade NAT (overlay VPNs) and IPv6 ULA.
+# Spelled out rather than ipaddress.is_private, which also covers reserved,
+# unspecified and documentation ranges.
+_PRIVATE_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+_HTTP_PRIVATE_MSG = "url must be https unless it is a private or loopback address"
+
+
+def _is_private_ip(addr):
+    """True when addr is a private, link-local, or loopback IP address."""
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0]) if isinstance(addr, str) else addr
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    return any(ip.version == net.version and ip in net for net in _PRIVATE_NETS)
+
+
+class _PrivateHTTPConnection(http.client.HTTPConnection):
+    """Plain HTTP connection restricted to private or loopback IP addresses.
+
+    Resolves the host once, requires every returned IP to be private/loopback,
+    connects directly to that verified sockaddr (eliminating DNS-rebinding
+    TOCTOU), and checks getpeername() before returning so Basic-auth credentials
+    are never written to a public peer.
+    """
+
+    def connect(self):
+        if self._tunnel_host:
+            raise EndpointRefused("http proxy tunnel is not allowed")
+        infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        if not infos or not all(_is_private_ip(info[4][0]) for info in infos):
+            raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        last_err = None
+        for af, socktype, proto, _canonname, sockaddr in infos:
+            sock = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(self.timeout)
+                if self.source_address:
+                    sock.bind(self.source_address)
+                sock.connect(sockaddr)
+                if not _is_private_ip(sock.getpeername()[0]):
+                    raise EndpointRefused(_HTTP_PRIVATE_MSG)
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                self.sock = sock
+                return
+            except EndpointRefused:
+                if sock is not None:
+                    sock.close()
+                raise
+            except OSError as e:
+                last_err = e
+                if sock is not None:
+                    sock.close()
+        if last_err is not None:
+            raise last_err
+        raise EndpointRefused(_HTTP_PRIVATE_MSG)
+
+
+class _PrivateHTTPHandler(urllib.request.HTTPHandler):
+    """Enforce the private-address boundary on every plain-HTTP connection."""
+
+    def http_open(self, req):
+        if req.has_proxy():
+            raise EndpointRefused("http cannot use a proxy")
+        return self.do_open(_PrivateHTTPConnection, req)
+
+
+class _HttpsOnlyProxyHandler(urllib.request.ProxyHandler):
+    """Never send plain-HTTP LAN traffic through an environment HTTP proxy."""
+
+    def __init__(self):
+        proxies = {
+            k: v for k, v in urllib.request.getproxies().items()
+            if k.lower() == "https"
+        }
+        super().__init__(proxies)
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib copies request headers onto a redirected request, so following a
+    3xx would replay Basic-auth credentials to wherever Location points."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(
+    _HttpsOnlyProxyHandler, _PrivateHTTPHandler, _NoRedirects
+)
+
+
+def _validate_url(url):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise EndpointRefused(_HTTP_PRIVATE_MSG)
+    if parts.scheme == "http":
+        try:
+            ip = ipaddress.ip_address(parts.hostname.split("%", 1)[0])
+        except ValueError:
+            ip = None
+        if ip is not None and not _is_private_ip(ip):
+            raise EndpointRefused(_HTTP_PRIVATE_MSG)
 
 
 def load_config(path=None):
@@ -65,6 +199,8 @@ def load_config(path=None):
 
 
 def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT):
+    url = ctl["url"].rstrip("/") + "/jsonrpc"
+    _validate_url(url)
     body = {"jsonrpc": "2.0", "id": 1, "method": method}
     if params:
         body["params"] = params
@@ -74,13 +210,20 @@ def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT):
         headers["Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
 
     req = urllib.request.Request(
-        ctl["url"].rstrip("/") + "/jsonrpc",
+        url,
         data=json.dumps(body).encode(),
         headers=headers,
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            payload = json.loads(r.read())
+        with _OPENER.open(req, timeout=timeout) as r:
+            if r.geturl() != url:
+                raise EndpointRefused("redirected")
+            raw = r.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise EndpointRefused("response too large")
+            payload = json.loads(raw)
+    except EndpointRefused:
+        raise
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             raise AuthFailed("auth failed")

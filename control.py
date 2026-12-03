@@ -30,6 +30,9 @@ def main(argv):
     except kodi.AuthFailed:
         print(json.dumps({"ok": False, "error": "auth failed"}))
         return 1
+    except kodi.EndpointRefused as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+        return 1
     except kodi.Unreachable as e:
         print(json.dumps({"ok": False, "error": str(e)}))
         return 1

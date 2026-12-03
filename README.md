@@ -36,7 +36,10 @@ put a working credential into stdout, into any shell that runs `backend.sh` by h
 whatever collects Quickshell's logs.
 
 Credentials reach the Python helpers through the config file *path* (`OMARCHY_KODI_CONFIG`), never
-through argv, so they never appear in `ps` for other users on the box.
+through argv, so they never appear in `ps` for other users on the box. Plain `http://` is allowed
+only when the actual connected address is private or loopback (enforced on the socket before any
+Basic-auth header is sent); any public destination requires `https://`. Redirects are never
+followed and JSON-RPC replies over 4 MiB are refused before parsing.
 
 ## Backend, without the bar
 

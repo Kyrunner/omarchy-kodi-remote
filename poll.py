@@ -191,6 +191,9 @@ def main():
     except kodi.AuthFailed:
         print(json.dumps({"ok": False, "error": "auth failed", "players": []}))
         return 1
+    except kodi.EndpointRefused as e:
+        print(json.dumps({"ok": False, "error": str(e), "players": []}))
+        return 1
     except kodi.Unreachable as e:
         print(json.dumps({"ok": False, "error": str(e), "players": []}))
         return 1
