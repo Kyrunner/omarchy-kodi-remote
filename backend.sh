@@ -29,15 +29,37 @@ CFG="${OMARCHY_KODI_CONFIG:-$HOME/.config/omarchy-kodi/config.json}"
 # so they never appear in `ps` for every other user on the box.
 export OMARCHY_KODI_CONFIG="$CFG"
 
+# Hard wall-clock guard around the Python worker so even a stuck DNS lookup
+# or slowly streaming peer cannot occupy the bar worker indefinitely.
+run_bounded() {
+  local secs="$1"
+  local fallback="$2"
+  shift 2
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --kill-after=2 "$secs" "$@"
+    local rc=$?
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+      printf '%s\n' "$fallback"
+      return 1
+    fi
+    return "$rc"
+  fi
+  "$@"
+}
+
 # Python resolves imports relative to the script's own directory, so kodi.py is
 # importable without touching PYTHONPATH.
 case "${1:-poll}" in
   poll)
-    exec python3 "$DIR/poll.py"
+    run_bounded 15 '{"ok":false,"error":"timed out","players":[]}' \
+      python3 "$DIR/poll.py"
+    exit $?
     ;;
   control)
     [ $# -eq 2 ] || { printf '{"ok":false,"error":"usage: control <action>"}\n'; exit 1; }
-    exec python3 "$DIR/control.py" "$2"
+    run_bounded 20 '{"ok":false,"error":"timed out"}' \
+      python3 "$DIR/control.py" "$2"
+    exit $?
     ;;
   *)
     printf '{"ok":false,"error":"unknown command","players":[]}\n'

@@ -39,7 +39,9 @@ Credentials reach the Python helpers through the config file *path* (`OMARCHY_KO
 through argv, so they never appear in `ps` for other users on the box. Plain `http://` is allowed
 only when the actual connected address is private or loopback (enforced on the socket before any
 Basic-auth header is sent); any public destination requires `https://`. Redirects are never
-followed and JSON-RPC replies over 4 MiB are refused before parsing.
+followed, JSON-RPC replies over 4 MiB are refused before parsing, every request enforces a single
+whole-request wall-clock deadline (rather than a per-read socket timeout that a slow trickle could
+stretch), and `backend.sh` wraps each worker with a hard `timeout` ceiling.
 
 ## Backend, without the bar
 
@@ -58,7 +60,7 @@ can only be checked by eye on the owner's screen.
 ```
 
 Faults are distinct and each names its own fix: `not configured`, `bad config`, `auth failed`,
-`unreachable`, `http <code>`, `bad response`, `nothing is playing`.
+`unreachable`, `timed out`, `http <code>`, `bad response`, `nothing is playing`.
 
 ## Install on a new machine
 
@@ -91,18 +93,29 @@ Kodi wraps every art path in its own proxy scheme with the real location percent
 image://http%3a%2f%2fhost%2fItems%2f<id>%2fImages%2fPrimary%2f0%3fFormat%3doriginal/
 ```
 
-so `_poster()` strips the `image://` prefix and Kodi's trailing slash, decodes what remains, and
+so `_poster_url()` strips the `image://` prefix and Kodi's trailing slash, decodes what remains, and
 keeps only `http(s)` results. That last guard matters: a Kodi with a local library reports art as
-`/storage/…`, `smb://` or a bare `DefaultVideo.png`, none of which QML's `Image` can fetch — those
-yield no thumbnail rather than a broken one.
+`/storage/…`, `smb://` or a bare `DefaultVideo.png`, which yield no thumbnail rather than a broken
+one.
 
 `maxHeight=180` is appended, guarded on the `/Images/` route so a non-Jellyfin source passes through
 untouched. Kodi hands out `Format=original`, which on this library is a 249KB poster; the same image
 with `maxHeight` is 23KB.
 
-**No credential is attached, and none is present to begin with.** Kodi's Jellyfin art URLs carry
-`Tag=` (a content hash) but not the `ApiKey=` that the *stream* URL does. That asymmetry is the whole
-reason the poster can be handed to QML while `file` cannot.
+**Qt never fetches posters over the network.** `poll.py` validates and downloads each poster through
+`kodi.fetch_poster()` under the same network safeguards as JSON-RPC, caches up to 16 verified raster
+images (JPEG/PNG/WebP/GIF) in a private `0700` runtime/cache directory, and hands `Panel.qml` a
+local `file:///` URI (`Panel.qml` refuses any non-`file:///` scheme):
+
+- **Destination allowlist:** posters are fetched only from the configured Kodi origin, the active
+  stream's origin when it resolves strictly to a LAN address (excluding link-local metadata ranges
+  and remote loopback), or optional explicit `"poster_origins": ["https://..."]` entries in
+  `config.json`. Plain `http://` still requires private/loopback addresses and refuses proxies.
+- **No credentials, no redirects:** Kodi Basic-auth headers are never sent on poster requests, URLs
+  with embedded credentials are refused, and 3xx redirects are rejected.
+- **Byte and time caps:** downloads are capped at 1 MiB and a 3s whole-request deadline (bounded by
+  the overall poll deadline), and non-raster payloads (including HTML and SVG) are rejected before
+  reaching Qt.
 
 > **Editing `Panel.qml` requires `omarchy-restart-shell`.** Plugin hot-reload picks up `backend.sh`
 > and the Python helpers but keeps serving a cached compile of the QML — the edit appears to do

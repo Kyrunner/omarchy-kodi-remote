@@ -11,11 +11,17 @@ for every other user on the box.
 """
 
 import base64
+import hashlib
 import http.client
+import io
 import ipaddress
 import json
 import os
+import pathlib
 import socket
+import stat
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,11 +29,20 @@ import urllib.request
 # Short on purpose: a sleeping Kodi must not wedge the widget's poll. The bar
 # polls every few seconds, so a long timeout would stack requests.
 POLL_TIMEOUT = 4.0
+POLL_TOTAL_TIMEOUT = 10.0
 COMMAND_TIMEOUT = 8.0
+CONTROL_TOTAL_TIMEOUT = 12.0
+POSTER_TIMEOUT = 3.0
 
 # A JSON-RPC reply is a few hundred bytes to a few KB; refuse anything larger
 # before parsing so a hostile endpoint cannot exhaust memory.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+# Scaled posters are ~23 KiB (originals ~250 KiB); cap poster downloads and the
+# local cache tightly before anything reaches Qt's image loader.
+MAX_POSTER_BYTES = 1 * 1024 * 1024
+POSTER_CACHE_TTL = 3600
+MAX_CACHED_POSTERS = 16
 
 CONFIG_PATH = os.environ.get(
     "OMARCHY_KODI_CONFIG", os.path.expanduser("~/.config/omarchy-kodi/config.json")
@@ -54,85 +69,368 @@ class EndpointRefused(Exception):
 # Loopback, RFC 1918, link-local, carrier-grade NAT (overlay VPNs) and IPv6 ULA.
 # Spelled out rather than ipaddress.is_private, which also covers reserved,
 # unspecified and documentation ranges.
-_PRIVATE_NETS = (
+_LOOPBACK_NETS = (
     ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+)
+_LINK_LOCAL_NETS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("fe80::/10"),
+)
+_LAN_NETS = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("169.254.0.0/16"),
     ipaddress.ip_network("100.64.0.0/10"),
-    ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("fc00::/7"),
-    ipaddress.ip_network("fe80::/10"),
 )
+_PRIVATE_NETS = _LOOPBACK_NETS + _LAN_NETS + _LINK_LOCAL_NETS
 
 _HTTP_PRIVATE_MSG = "url must be https unless it is a private or loopback address"
+_POSTER_DEST_MSG = "poster destination is not allowed"
+
+_DISALLOWED_POSTER_CT_PREFIXES = (
+    "text/",
+    "application/json",
+    "application/xml",
+    "application/javascript",
+    "application/xhtml",
+    "image/svg",
+)
+
+
+def _parse_ip(addr):
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0]) if isinstance(addr, str) else addr
+    except ValueError:
+        return None
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    return ip
+
+
+def _in_nets(addr, nets):
+    ip = _parse_ip(addr)
+    if ip is None:
+        return False
+    return any(ip.version == net.version and ip in net for net in nets)
 
 
 def _is_private_ip(addr):
     """True when addr is a private, link-local, or loopback IP address."""
-    try:
-        ip = ipaddress.ip_address(addr.split("%", 1)[0]) if isinstance(addr, str) else addr
-    except ValueError:
+    return _in_nets(addr, _PRIVATE_NETS)
+
+
+def _is_lan_ip(addr):
+    """True when addr is an RFC 1918, CGNAT, or IPv6 ULA address (excludes
+    loopback and link-local metadata ranges)."""
+    return _in_nets(addr, _LAN_NETS)
+
+
+def _is_loopback_ip(addr):
+    return _in_nets(addr, _LOOPBACK_NETS)
+
+
+def _is_loopback_host(host):
+    if not host:
         return False
-    if getattr(ip, "ipv4_mapped", None) is not None:
-        ip = ip.ipv4_mapped
-    return any(ip.version == net.version and ip in net for net in _PRIVATE_NETS)
+    return host.lower() == "localhost" or _is_loopback_ip(host)
+
+
+def _remaining(deadline):
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("request timed out")
+    return rem
+
+
+def _effective_deadline(timeout, deadline=None):
+    req_deadline = time.monotonic() + float(timeout)
+    if deadline is not None:
+        req_deadline = min(req_deadline, float(deadline))
+    return req_deadline
+
+
+class _DeadlineSocket:
+    """Wraps a connected socket or SSLSocket so every send/recv re-arms the
+    socket timeout from one monotonic deadline rather than resetting per op."""
+
+    def __init__(self, sock, deadline):
+        self._sock = sock
+        self._deadline = deadline
+        self._io_refs = 0
+        self._closed = False
+
+    def _arm(self):
+        self._sock.settimeout(_remaining(self._deadline))
+
+    def recv(self, *args, **kwargs):
+        self._arm()
+        return self._sock.recv(*args, **kwargs)
+
+    def recv_into(self, *args, **kwargs):
+        self._arm()
+        return self._sock.recv_into(*args, **kwargs)
+
+    def send(self, *args, **kwargs):
+        self._arm()
+        return self._sock.send(*args, **kwargs)
+
+    def sendall(self, data, *args, **kwargs):
+        view = memoryview(data).cast("B")
+        total = len(view)
+        sent = 0
+        while sent < total:
+            self._arm()
+            n = self._sock.send(view[sent:])
+            if n == 0:
+                raise ConnectionError("socket connection broken")
+            sent += n
+
+    def makefile(self, mode="r", buffering=None, *, encoding=None, errors=None, newline=None):
+        if not set(mode) <= {"r", "w", "b"}:
+            raise ValueError("invalid mode %r (only r, w, b allowed)" % (mode,))
+        writing = "w" in mode
+        reading = "r" in mode or not writing
+        binary = "b" in mode
+        rawmode = ("r" if reading else "") + ("w" if writing else "")
+        raw = socket.SocketIO(self, rawmode)
+        self._io_refs += 1
+        if buffering is None:
+            buffering = -1
+        if buffering < 0:
+            buffering = io.DEFAULT_BUFFER_SIZE
+        if buffering == 0:
+            if not binary:
+                raise ValueError("unbuffered streams must be binary")
+            return raw
+        if reading and writing:
+            buf = io.BufferedRWPair(raw, raw, buffering)
+        elif reading:
+            buf = io.BufferedReader(raw, buffering)
+        else:
+            buf = io.BufferedWriter(raw, buffering)
+        if binary:
+            return buf
+        text = io.TextIOWrapper(buf, encoding, errors, newline)
+        text.mode = mode
+        return text
+
+    def _decref_socketios(self):
+        if self._io_refs > 0:
+            self._io_refs -= 1
+        if self._closed and self._io_refs <= 0:
+            self._sock.close()
+
+    def close(self):
+        self._closed = True
+        if self._io_refs <= 0:
+            self._sock.close()
+
+    def settimeout(self, value):
+        rem = _remaining(self._deadline)
+        if value is None or value > rem:
+            value = rem
+        self._sock.settimeout(value)
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+def _connect_with_deadline(
+    host,
+    port,
+    deadline,
+    source_address=None,
+    ip_validator=None,
+    ip_error_msg=_HTTP_PRIVATE_MSG,
+):
+    """Resolve once, validate every returned IP, connect directly to the
+    verified sockaddr (no DNS-rebinding TOCTOU), verify getpeername(), and bound
+    every attempt by `deadline`."""
+    _remaining(deadline)
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        raise EndpointRefused(ip_error_msg)
+    if ip_validator is not None and not all(ip_validator(info[4][0]) for info in infos):
+        raise EndpointRefused(ip_error_msg)
+
+    last_err = None
+    for af, socktype, proto, _canonname, sockaddr in infos:
+        sock = None
+        try:
+            rem = _remaining(deadline)
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(rem)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            if ip_validator is not None and not ip_validator(sock.getpeername()[0]):
+                raise EndpointRefused(ip_error_msg)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            return sock
+        except (EndpointRefused, TimeoutError):
+            if sock is not None:
+                sock.close()
+            raise
+        except OSError as e:
+            last_err = e
+            if sock is not None:
+                sock.close()
+    if last_err is not None:
+        raise last_err
+    raise EndpointRefused(ip_error_msg)
 
 
 class _PrivateHTTPConnection(http.client.HTTPConnection):
-    """Plain HTTP connection restricted to private or loopback IP addresses.
+    """Plain HTTP connection restricted by an IP validator and a single
+    whole-request deadline."""
 
-    Resolves the host once, requires every returned IP to be private/loopback,
-    connects directly to that verified sockaddr (eliminating DNS-rebinding
-    TOCTOU), and checks getpeername() before returning so Basic-auth credentials
-    are never written to a public peer.
-    """
+    def __init__(
+        self,
+        host,
+        port=None,
+        timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address=None,
+        blocksize=8192,
+        *,
+        deadline=None,
+        ip_validator=_is_private_ip,
+        ip_error_msg=_HTTP_PRIVATE_MSG,
+    ):
+        super().__init__(
+            host, port=port, timeout=timeout, source_address=source_address, blocksize=blocksize
+        )
+        self._deadline = (
+            deadline
+            if deadline is not None
+            else time.monotonic() + (timeout if isinstance(timeout, (int, float)) else COMMAND_TIMEOUT)
+        )
+        self._ip_validator = ip_validator
+        self._ip_error_msg = ip_error_msg
 
     def connect(self):
         if self._tunnel_host:
             raise EndpointRefused("http proxy tunnel is not allowed")
-        infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
-        if not infos or not all(_is_private_ip(info[4][0]) for info in infos):
-            raise EndpointRefused(_HTTP_PRIVATE_MSG)
-        last_err = None
-        for af, socktype, proto, _canonname, sockaddr in infos:
-            sock = None
+        sock = _connect_with_deadline(
+            self.host,
+            self.port,
+            self._deadline,
+            source_address=self.source_address,
+            ip_validator=self._ip_validator,
+            ip_error_msg=self._ip_error_msg,
+        )
+        self.sock = _DeadlineSocket(sock, self._deadline)
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection enforcing a single whole-request deadline and optional
+    IP-boundary validation before TLS handshake."""
+
+    def __init__(
+        self,
+        host,
+        port=None,
+        timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address=None,
+        *,
+        context=None,
+        blocksize=8192,
+        deadline=None,
+        ip_validator=None,
+        ip_error_msg=_POSTER_DEST_MSG,
+    ):
+        super().__init__(
+            host,
+            port=port,
+            timeout=timeout,
+            source_address=source_address,
+            context=context,
+            blocksize=blocksize,
+        )
+        self._deadline = (
+            deadline
+            if deadline is not None
+            else time.monotonic() + (timeout if isinstance(timeout, (int, float)) else COMMAND_TIMEOUT)
+        )
+        self._ip_validator = ip_validator
+        self._ip_error_msg = ip_error_msg
+
+    def connect(self):
+        if self._tunnel_host and self._ip_validator is not None:
+            raise EndpointRefused("proxy tunnel is not allowed")
+        raw_sock = _connect_with_deadline(
+            self.host,
+            self.port,
+            self._deadline,
+            source_address=self.source_address,
+            ip_validator=self._ip_validator,
+            ip_error_msg=self._ip_error_msg,
+        )
+        try:
+            if self._tunnel_host:
+                self.sock = _DeadlineSocket(raw_sock, self._deadline)
+                self._tunnel()
+                server_hostname = self._tunnel_host
+            else:
+                server_hostname = self.host
+            raw_sock.settimeout(_remaining(self._deadline))
+            tls_sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+            self.sock = _DeadlineSocket(tls_sock, self._deadline)
+        except Exception:
             try:
-                sock = socket.socket(af, socktype, proto)
-                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
-                    sock.settimeout(self.timeout)
-                if self.source_address:
-                    sock.bind(self.source_address)
-                sock.connect(sockaddr)
-                if not _is_private_ip(sock.getpeername()[0]):
-                    raise EndpointRefused(_HTTP_PRIVATE_MSG)
-                try:
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except OSError:
-                    pass
-                self.sock = sock
-                return
-            except EndpointRefused:
-                if sock is not None:
-                    sock.close()
-                raise
-            except OSError as e:
-                last_err = e
-                if sock is not None:
-                    sock.close()
-        if last_err is not None:
-            raise last_err
-        raise EndpointRefused(_HTTP_PRIVATE_MSG)
+                raw_sock.close()
+            except OSError:
+                pass
+            self.sock = None
+            raise
 
 
 class _PrivateHTTPHandler(urllib.request.HTTPHandler):
-    """Enforce the private-address boundary on every plain-HTTP connection."""
+    """Enforce the IP boundary and whole-request deadline on every plain-HTTP
+    connection."""
+
+    def __init__(self, deadline, ip_validator=_is_private_ip, ip_error_msg=_HTTP_PRIVATE_MSG):
+        super().__init__()
+        self._deadline = deadline
+        self._ip_validator = ip_validator
+        self._ip_error_msg = ip_error_msg
 
     def http_open(self, req):
         if req.has_proxy():
             raise EndpointRefused("http cannot use a proxy")
-        return self.do_open(_PrivateHTTPConnection, req)
+        return self.do_open(
+            _PrivateHTTPConnection,
+            req,
+            deadline=self._deadline,
+            ip_validator=self._ip_validator,
+            ip_error_msg=self._ip_error_msg,
+        )
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    """Enforce the whole-request deadline and optional IP boundary on HTTPS."""
+
+    def __init__(self, deadline, ip_validator=None, ip_error_msg=_POSTER_DEST_MSG):
+        super().__init__()
+        self._deadline = deadline
+        self._ip_validator = ip_validator
+        self._ip_error_msg = ip_error_msg
+
+    def https_open(self, req):
+        if self._ip_validator is not None and req.has_proxy():
+            raise EndpointRefused("proxy is not allowed")
+        return self.do_open(
+            _DeadlineHTTPSConnection,
+            req,
+            context=self._context,
+            deadline=self._deadline,
+            ip_validator=self._ip_validator,
+            ip_error_msg=self._ip_error_msg,
+        )
 
 
 class _HttpsOnlyProxyHandler(urllib.request.ProxyHandler):
@@ -148,15 +446,52 @@ class _HttpsOnlyProxyHandler(urllib.request.ProxyHandler):
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
     """urllib copies request headers onto a redirected request, so following a
-    3xx would replay Basic-auth credentials to wherever Location points."""
+    3xx would replay Basic-auth credentials or escape destination checks."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
-_OPENER = urllib.request.build_opener(
-    _HttpsOnlyProxyHandler, _PrivateHTTPHandler, _NoRedirects
-)
+def _build_opener(
+    deadline,
+    *,
+    http_ip_validator=_is_private_ip,
+    https_ip_validator=None,
+    ip_error_msg=_HTTP_PRIVATE_MSG,
+    allow_https_proxy=True,
+):
+    proxy_handler = _HttpsOnlyProxyHandler() if allow_https_proxy else urllib.request.ProxyHandler({})
+    return urllib.request.build_opener(
+        proxy_handler,
+        _PrivateHTTPHandler(deadline, ip_validator=http_ip_validator, ip_error_msg=ip_error_msg),
+        _DeadlineHTTPSHandler(deadline, ip_validator=https_ip_validator, ip_error_msg=ip_error_msg),
+        _NoRedirects(),
+    )
+
+
+def _origin(url):
+    """Normalized (scheme, hostname_lower, port) for an http(s) URL, or None.
+
+    Rejects control characters, non-http(s) schemes, embedded credentials
+    (user:pass@), missing hostnames, and invalid ports.
+    """
+    if not isinstance(url, str) or not url:
+        return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, parts.hostname.lower(), port)
 
 
 def _validate_url(url):
@@ -164,12 +499,43 @@ def _validate_url(url):
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise EndpointRefused(_HTTP_PRIVATE_MSG)
     if parts.scheme == "http":
-        try:
-            ip = ipaddress.ip_address(parts.hostname.split("%", 1)[0])
-        except ValueError:
-            ip = None
+        ip = _parse_ip(parts.hostname)
         if ip is not None and not _is_private_ip(ip):
             raise EndpointRefused(_HTTP_PRIVATE_MSG)
+
+
+def _read_bounded(resp, max_bytes, deadline):
+    """Read an HTTP response body enforcing both `max_bytes` and `deadline`."""
+    headers = getattr(resp, "headers", None)
+    if headers is not None:
+        cl = headers.get("Content-Length")
+        if cl is not None:
+            try:
+                if int(cl) > max_bytes:
+                    raise EndpointRefused("response too large")
+            except ValueError:
+                pass
+    chunks = []
+    total = 0
+    while True:
+        _remaining(deadline)
+        want = min(65536, max_bytes - total + 1)
+        chunk = resp.read1(want)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise EndpointRefused("response too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _is_timeout_error(err):
+    if isinstance(err, TimeoutError):
+        return True
+    if isinstance(err, urllib.error.URLError) and isinstance(err.reason, TimeoutError):
+        return True
+    return False
 
 
 def load_config(path=None):
@@ -191,14 +557,26 @@ def load_config(path=None):
     if not url:
         raise ConfigError("bad config")
 
+    raw_origins = cfg.get("poster_origins")
+    poster_origins = []
+    if raw_origins is not None:
+        if not isinstance(raw_origins, list):
+            raise ConfigError("bad config")
+        for entry in raw_origins:
+            if not isinstance(entry, str) or _origin(entry.strip()) is None:
+                raise ConfigError("bad config")
+            poster_origins.append(entry.strip())
+
     return {
         "url": url,
         "user": str(cfg.get("user") or "").strip(),
         "password": str(cfg.get("password") or "").strip(),
+        "poster_origins": poster_origins,
     }
 
 
-def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT):
+def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT, deadline=None):
+    req_deadline = _effective_deadline(timeout, deadline)
     url = ctl["url"].rstrip("/") + "/jsonrpc"
     _validate_url(url)
     body = {"jsonrpc": "2.0", "id": 1, "method": method}
@@ -214,21 +592,24 @@ def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT):
         data=json.dumps(body).encode(),
         headers=headers,
     )
+    opener = _build_opener(req_deadline)
     try:
-        with _OPENER.open(req, timeout=timeout) as r:
+        with opener.open(req, timeout=_remaining(req_deadline)) as r:
             if r.geturl() != url:
                 raise EndpointRefused("redirected")
-            raw = r.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_RESPONSE_BYTES:
-                raise EndpointRefused("response too large")
+            raw = _read_bounded(r, MAX_RESPONSE_BYTES, req_deadline)
             payload = json.loads(raw)
     except EndpointRefused:
         raise
     except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
+        code = e.code
+        e.close()
+        if code in (401, 403):
             raise AuthFailed("auth failed")
-        raise Unreachable("http %d" % e.code)
-    except Exception:
+        raise Unreachable("http %d" % code)
+    except Exception as e:
+        if _is_timeout_error(e):
+            raise Unreachable("timed out")
         raise Unreachable("unreachable")
 
     # A JSON-RPC error is a 200 with an `error` member, so it has to be checked
@@ -240,11 +621,248 @@ def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT):
     return payload
 
 
-def active_players(ctl, timeout=POLL_TIMEOUT):
-    return rpc(ctl, "Player.GetActivePlayers", timeout=timeout).get("result") or []
+def _poster_policy(poster_url, ctl, stream_url=None):
+    """Validate that `poster_url` targets an allowed origin and return
+    (http_ip_validator, https_ip_validator, allow_https_proxy).
+
+    Allowed destinations:
+    1. Exact origin of the configured Kodi server (`ctl["url"]`).
+    2. Exact origin of an entry in `ctl["poster_origins"]` (explicit opt-in).
+       Plain `http://` in (1) and (2) still requires private/loopback IPs.
+    3. Exact origin of the currently playing stream (`stream_url`, e.g. a LAN
+       Jellyfin server), restricted to non-link-local LAN IPs (or loopback only
+       when Kodi itself is configured on loopback) on BOTH http and https, with
+       all proxies disabled.
+    """
+    poster_orig = _origin(poster_url)
+    if poster_orig is None:
+        raise EndpointRefused(_POSTER_DEST_MSG)
+
+    kodi_orig = _origin(ctl.get("url") or "")
+    extra_origs = {
+        orig for orig in (_origin(o) for o in (ctl.get("poster_origins") or [])) if orig is not None
+    }
+    poster_scheme, poster_host, _poster_port = poster_orig
+    literal_ip = _parse_ip(poster_host)
+
+    if poster_orig == kodi_orig or poster_orig in extra_origs:
+        if poster_scheme == "http":
+            if literal_ip is not None and not _is_private_ip(literal_ip):
+                raise EndpointRefused(_HTTP_PRIVATE_MSG)
+            return (_is_private_ip, None, False)
+        return (_is_private_ip, None, True)
+
+    stream_orig = _origin(stream_url)
+    if stream_orig is not None and poster_orig == stream_orig:
+        kodi_is_loopback = kodi_orig is not None and _is_loopback_host(kodi_orig[1])
+
+        def _stream_ip_allowed(addr):
+            if _is_lan_ip(addr):
+                return True
+            if kodi_is_loopback and _is_loopback_ip(addr):
+                return True
+            return False
+
+        if literal_ip is not None and not _stream_ip_allowed(literal_ip):
+            raise EndpointRefused(_POSTER_DEST_MSG)
+        return (_stream_ip_allowed, _stream_ip_allowed, False)
+
+    raise EndpointRefused(_POSTER_DEST_MSG)
 
 
-def passthrough(ctl, timeout=POLL_TIMEOUT):
+def _detect_image_ext(data):
+    """Identify supported raster image formats by magic bytes; refuse everything
+    else (HTML, SVG/XML, JSON, scripts)."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def _default_poster_cache_dir():
+    override = os.environ.get("OMARCHY_KODI_CACHE_DIR")
+    if override:
+        return override
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        try:
+            st = os.lstat(runtime_dir)
+            if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid():
+                return os.path.join(runtime_dir, "omarchy-kodi", "posters")
+        except OSError:
+            pass
+    cache_home = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(cache_home, "omarchy-kodi", "posters")
+
+
+def _ensure_private_dir(path):
+    """Create `path` (and its immediate parent if needed) with 0700 permissions,
+    refusing symlinks or directories owned by another user."""
+    uid = os.getuid()
+    p = pathlib.Path(path)
+    parent = p.parent
+    if not parent.exists():
+        parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    # Only enforce ownership on our own cache leaf (and parent if it's omarchy-kodi).
+    if parent.name == "omarchy-kodi":
+        pst = os.lstat(parent)
+        if not stat.S_ISDIR(pst.st_mode) or pst.st_uid != uid:
+            raise OSError("unsafe cache parent directory")
+        if pst.st_mode & 0o077:
+            os.chmod(parent, 0o700)
+
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+        raise OSError("unsafe cache directory")
+    if st.st_mode & 0o077:
+        os.chmod(path, 0o700)
+    return str(p.resolve())
+
+
+def _lookup_cached_poster(cache_dir, key, max_bytes=MAX_POSTER_BYTES):
+    uid = os.getuid()
+    now = time.time()
+    for ext in (".jpg", ".png", ".webp", ".gif"):
+        candidate = os.path.join(cache_dir, key + ext)
+        try:
+            st = os.lstat(candidate)
+        except OSError:
+            continue
+        if (
+            stat.S_ISREG(st.st_mode)
+            and st.st_uid == uid
+            and 0 < st.st_size <= max_bytes
+            and (now - st.st_mtime) < POSTER_CACHE_TTL
+        ):
+            return pathlib.Path(candidate).as_uri()
+    return None
+
+
+def _prune_poster_cache(cache_dir):
+    entries = []
+    now = time.time()
+    try:
+        with os.scandir(cache_dir) as it:
+            for entry in it:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if entry.name.startswith(".tmp-"):
+                    if now - st.st_mtime > 60:
+                        try:
+                            os.unlink(entry.path)
+                        except OSError:
+                            pass
+                    continue
+                entries.append((st.st_mtime, entry.path))
+    except OSError:
+        return
+    entries.sort(reverse=True)
+    for _mtime, stale_path in entries[MAX_CACHED_POSTERS:]:
+        try:
+            os.unlink(stale_path)
+        except OSError:
+            pass
+
+
+def fetch_poster(
+    ctl,
+    poster_url,
+    stream_url=None,
+    timeout=POSTER_TIMEOUT,
+    deadline=None,
+    max_bytes=MAX_POSTER_BYTES,
+    cache_dir=None,
+):
+    """Validate, download (with strict destination/byte/time caps), verify as a
+    raster image, and locally cache a poster. Returns a local `file:///` URI."""
+    req_deadline = _effective_deadline(timeout, deadline)
+    http_validator, https_validator, allow_https_proxy = _poster_policy(
+        poster_url, ctl, stream_url=stream_url
+    )
+
+    resolved_cache_dir = _ensure_private_dir(cache_dir or _default_poster_cache_dir())
+    key = hashlib.sha256(poster_url.encode("utf-8")).hexdigest()[:32]
+    cached = _lookup_cached_poster(resolved_cache_dir, key, max_bytes=max_bytes)
+    if cached is not None:
+        return cached
+
+    # Never attach Kodi Basic-auth credentials to poster requests.
+    req = urllib.request.Request(
+        poster_url,
+        headers={"Accept": "image/jpeg,image/png,image/webp,image/gif"},
+    )
+    opener = _build_opener(
+        req_deadline,
+        http_ip_validator=http_validator,
+        https_ip_validator=https_validator,
+        ip_error_msg=_POSTER_DEST_MSG,
+        allow_https_proxy=allow_https_proxy,
+    )
+    try:
+        with opener.open(req, timeout=_remaining(req_deadline)) as r:
+            if r.geturl() != poster_url:
+                raise EndpointRefused("redirected")
+            ct = (r.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ct and ct.startswith(_DISALLOWED_POSTER_CT_PREFIXES):
+                raise EndpointRefused("unsupported poster format")
+            raw = _read_bounded(r, max_bytes, req_deadline)
+    except EndpointRefused:
+        raise
+    except urllib.error.HTTPError as e:
+        code = e.code
+        e.close()
+        raise Unreachable("http %d" % code)
+    except Exception as e:
+        if _is_timeout_error(e):
+            raise Unreachable("timed out")
+        raise Unreachable("unreachable")
+
+    ext = _detect_image_ext(raw)
+    if ext is None:
+        raise EndpointRefused("unsupported poster format")
+
+    dst_path = os.path.join(resolved_cache_dir, key + ext)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=resolved_cache_dir, prefix=".tmp-", delete=False
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(raw)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, dst_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    _prune_poster_cache(resolved_cache_dir)
+    return pathlib.Path(dst_path).as_uri()
+
+
+def active_players(ctl, timeout=POLL_TIMEOUT, deadline=None):
+    return rpc(
+        ctl, "Player.GetActivePlayers", timeout=timeout, deadline=deadline
+    ).get("result") or []
+
+
+def passthrough(ctl, timeout=POLL_TIMEOUT, deadline=None):
     """True when Kodi is bitstreaming audio to an external decoder.
 
     Unlike Player.GetProperties' `canseek`, which reports true even where seeking
@@ -262,14 +880,19 @@ def passthrough(ctl, timeout=POLL_TIMEOUT):
             "Settings.GetSettingValue",
             {"setting": "audiooutput.passthrough"},
             timeout=timeout,
+            deadline=deadline,
         ).get("result") or {}
         return bool(r.get("value"))
     except Exception:
         return False
 
 
-def control(ctl, action):
+def control(ctl, action, deadline=None):
     """Raises on failure. Returns nothing useful; the next poll is the truth."""
+    req_deadline = (
+        float(deadline) if deadline is not None else time.monotonic() + CONTROL_TOTAL_TIMEOUT
+    )
+
     # Volume and mute go through Input.ExecuteAction, NOT Application.SetVolume.
     #
     # ExecuteAction is the user-level action — the same path a remote's volume
@@ -289,31 +912,35 @@ def control(ctl, action):
     # These are application-level and work with nothing playing, which is exactly
     # when you want to turn a too-loud Kodi down.
     if action == "volup":
-        return rpc(ctl, "Input.ExecuteAction", {"action": "volumeup"})
+        return rpc(ctl, "Input.ExecuteAction", {"action": "volumeup"}, deadline=req_deadline)
     if action == "voldown":
-        return rpc(ctl, "Input.ExecuteAction", {"action": "volumedown"})
+        return rpc(ctl, "Input.ExecuteAction", {"action": "volumedown"}, deadline=req_deadline)
     if action == "mute":
-        return rpc(ctl, "Input.ExecuteAction", {"action": "mute"})
+        return rpc(ctl, "Input.ExecuteAction", {"action": "mute"}, deadline=req_deadline)
 
-    players = active_players(ctl, timeout=COMMAND_TIMEOUT)
+    players = active_players(ctl, timeout=COMMAND_TIMEOUT, deadline=req_deadline)
     if not players:
         raise RuntimeError("nothing is playing")
     pid = players[0]["playerid"]
 
     if action == "playpause":
-        return rpc(ctl, "Player.PlayPause", {"playerid": pid})
+        return rpc(ctl, "Player.PlayPause", {"playerid": pid}, deadline=req_deadline)
     if action == "stop":
-        return rpc(ctl, "Player.Stop", {"playerid": pid})
+        return rpc(ctl, "Player.Stop", {"playerid": pid}, deadline=req_deadline)
     if action == "next":
-        return rpc(ctl, "Player.GoTo", {"playerid": pid, "to": "next"})
+        return rpc(ctl, "Player.GoTo", {"playerid": pid, "to": "next"}, deadline=req_deadline)
     if action == "previous":
         # Kodi's "previous" restarts the current item first, matching every other
         # player; a second press within a couple of seconds is what steps back.
         # That is Kodi's behaviour, not something to paper over here.
-        return rpc(ctl, "Player.GoTo", {"playerid": pid, "to": "previous"})
+        return rpc(ctl, "Player.GoTo", {"playerid": pid, "to": "previous"}, deadline=req_deadline)
     if action == "back30":
-        return rpc(ctl, "Player.Seek", {"playerid": pid, "value": {"seconds": -30}})
+        return rpc(
+            ctl, "Player.Seek", {"playerid": pid, "value": {"seconds": -30}}, deadline=req_deadline
+        )
     if action == "fwd30":
-        return rpc(ctl, "Player.Seek", {"playerid": pid, "value": {"seconds": 30}})
+        return rpc(
+            ctl, "Player.Seek", {"playerid": pid, "value": {"seconds": 30}}, deadline=req_deadline
+        )
 
     raise ValueError("unknown action %r" % action)

@@ -14,6 +14,7 @@ needs.
 
 import json
 import sys
+import time
 from urllib.parse import unquote, urlsplit
 
 import kodi
@@ -53,8 +54,8 @@ def _source(file_url):
     return "%s:%d" % (host, parts.port) if parts.port else host
 
 
-def _poster(item):
-    """Playable http(s) poster URL, or "" when there is nothing usable.
+def _poster_url(item):
+    """Unwrapped http(s) poster candidate URL from Kodi item art, or "".
 
     Kodi wraps every art path in its own `image://` proxy with the real location
     percent-encoded inside, e.g.
@@ -66,34 +67,53 @@ def _poster(item):
     "poster artwork" means for TV — tall, recognisable, the same all season.
 
     Only http(s) survives. A Kodi playing local files reports art as `/storage/...`,
-    `smb://` or a bare `DefaultVideo.png`, none of which QML's Image can load over
-    the network; those return "" and the panel shows no thumbnail rather than a
-    broken one.
-
-    No credential is attached, and none is present to begin with: Kodi's Jellyfin art
-    URLs carry `Tag=` (a content hash) but not the `ApiKey=` that the *stream* URL
-    does. That is why this can be handed straight to QML while `file` cannot.
+    `smb://` or a bare `DefaultVideo.png`; those return "" and the panel shows no
+    thumbnail rather than a broken one.
     """
     art = item.get("art") or {}
     raw = art.get("poster") or art.get("thumb") or item.get("thumbnail") or ""
-    url = str(raw)
+    url = str(raw).strip()
 
     if url.startswith("image://"):
         url = url[len("image://"):]
     # Trailing slash is Kodi's, added outside the encoding — strip before decoding
     # or it becomes part of the query string.
-    url = unquote(url.rstrip("/"))
+    url = unquote(url.rstrip("/")).strip()
 
     if not url.lower().startswith(("http://", "https://")):
         return ""
 
     # Jellyfin's image route honours maxHeight even alongside Format=original.
     # Guarded on the route so a non-Jellyfin source is left exactly as Kodi gave it.
-    if "/Images/" in url:
+    if "/Images/" in url and "maxHeight=" not in url:
         sep = "&" if "?" in url else "?"
         url = "%s%smaxHeight=%d" % (url, sep, POSTER_MAX_HEIGHT)
 
     return url
+
+
+def _poster(ctl, item, deadline=None):
+    """Validated, byte- and time-capped local file:/// poster URI, or "".
+
+    Fetches the poster through kodi.fetch_poster() under the same destination,
+    redirect, size, and whole-request deadline safeguards as JSON-RPC so Qt's
+    Image loader never initiates arbitrary HTTP(S) requests. A refused, slow,
+    oversized, or non-image poster degrades cleanly to "" without failing the
+    rest of the poll.
+    """
+    url = _poster_url(item)
+    if not url:
+        return ""
+    try:
+        return kodi.fetch_poster(
+            ctl,
+            url,
+            stream_url=item.get("file"),
+            timeout=kodi.POSTER_TIMEOUT,
+            deadline=deadline,
+        )
+    except Exception:
+        return ""
 
 
 def _subtitle(item):
@@ -120,7 +140,7 @@ def _subtitle(item):
     return str(year) if year not in UNSET else ""
 
 
-def describe(ctl, player):
+def describe(ctl, player, deadline=None):
     pid = player.get("playerid")
     item = (
         kodi.rpc(
@@ -134,6 +154,7 @@ def describe(ctl, player):
                 ],
             },
             timeout=kodi.POLL_TIMEOUT,
+            deadline=deadline,
         ).get("result")
         or {}
     ).get("item") or {}
@@ -144,6 +165,7 @@ def describe(ctl, player):
             "Player.GetProperties",
             {"playerid": pid, "properties": ["speed", "time", "totaltime"]},
             timeout=kodi.POLL_TIMEOUT,
+            deadline=deadline,
         ).get("result")
         or {}
     )
@@ -164,7 +186,7 @@ def describe(ctl, player):
         # paused and must not render as such.
         "paused": int(props.get("speed") or 0) == 0,
         "source": _source(item.get("file")),
-        "poster_url": _poster(item),
+        "poster_url": _poster(ctl, item, deadline=deadline),
     }
 
 
@@ -175,19 +197,25 @@ def main():
         print(json.dumps({"ok": False, "error": str(e), "players": []}))
         return 1
 
+    deadline = time.monotonic() + kodi.POLL_TOTAL_TIMEOUT
     try:
-        players = kodi.active_players(ctl)
+        players = kodi.active_players(ctl, deadline=deadline)
         app = (
             kodi.rpc(
                 ctl,
                 "Application.GetProperties",
                 {"properties": ["volume", "muted"]},
                 timeout=kodi.POLL_TIMEOUT,
+                deadline=deadline,
             ).get("result")
             or {}
         )
-        passthrough = kodi.passthrough(ctl)
-        described = [describe(ctl, p) for p in players if p.get("playerid") is not None]
+        passthrough = kodi.passthrough(ctl, deadline=deadline)
+        described = [
+            describe(ctl, p, deadline=deadline)
+            for p in players
+            if p.get("playerid") is not None
+        ]
     except kodi.AuthFailed:
         print(json.dumps({"ok": False, "error": "auth failed", "players": []}))
         return 1

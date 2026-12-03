@@ -8,6 +8,7 @@ of the result would disagree with the bar the moment Kodi did something else.
 
 import json
 import sys
+import time
 
 import kodi
 
@@ -25,8 +26,9 @@ def main(argv):
         print(json.dumps({"ok": False, "error": str(e)}))
         return 1
 
+    deadline = time.monotonic() + kodi.CONTROL_TOTAL_TIMEOUT
     try:
-        kodi.control(ctl, action)
+        kodi.control(ctl, action, deadline=deadline)
     except kodi.AuthFailed:
         print(json.dumps({"ok": False, "error": "auth failed"}))
         return 1
