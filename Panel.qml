@@ -2,11 +2,9 @@
 // Structure and property names follow ky.jellyfin-nowplaying, which is the
 // working reference for Omarchy's bar-widget contract on this machine.
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
-import Quickshell
-import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Panel {
@@ -15,26 +13,40 @@ Panel {
   ipcTarget: "ky.kodi-remote"
   manageIpc: false
 
+  // Bar orientation and geometry from PluginBarApi (Panel does not inherit BarWidget).
+  property string fixedEdge: "center"
+  readonly property bool vertical: bar ? bar.vertical : false
+  readonly property int barSize: (bar && bar.barSize > 0)
+    ? bar.barSize
+    : (vertical ? Style.bar.sizeVertical : Style.bar.sizeHorizontal)
+
   readonly property bool hideWhenIdle: (root.settings && root.settings.hideWhenIdle !== undefined)
                                        ? root.settings.hideWhenIdle : true
 
   // ⛔ WITHOUT THESE THE WIDGET IS INVISIBLE. A Panel with no implicit size gets
-  // allocated zero width by the bar: it loads, runs, logs nothing fatal, and
-  // simply never appears. Idle -> zero width, which is how "quiet when nothing
-  // is playing" is honestly expressed; a FAULT keeps its width, so broken never
-  // looks like idle. A poll that has failed but is not yet a fault also stays
-  // hidden — that is the boot case, before WiFi associates.
-  implicitWidth: (root.hideWhenIdle && kodi.ok && kodi.count === 0)
-                 || (!kodi.ok && !kodi.faulted && kodi.count === 0)
-                 ? 0 : button.implicitWidth
-  implicitHeight: button.implicitHeight
+  // allocated zero extent by the bar: it loads, runs, logs nothing fatal, and
+  // simply never appears. Idle -> zero extent along the bar, which is how "quiet
+  // when nothing is playing" is honestly expressed; a FAULT keeps its slot, so
+  // broken never looks like idle. A poll that has failed but is not yet a fault
+  // also stays hidden — that is the boot case, before WiFi associates.
+  readonly property bool barButtonShown: !((root.hideWhenIdle && kodi.ok && kodi.count === 0)
+                                           || (!kodi.ok && !kodi.faulted && kodi.count === 0))
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  // Collapse along the bar's main axis (width on horizontal bars, height on
+  // vertical bars) while keeping the cross-axis matched to root.barSize.
+  implicitWidth: root.vertical
+                 ? root.barSize
+                 : (root.barButtonShown ? button.implicitWidth : 0)
+  implicitHeight: root.vertical
+                  ? (root.barButtonShown ? button.implicitHeight : 0)
+                  : root.barSize
+
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   // `bar` exposes foreground and urgent, but NOT accent — reading it off bar
   // yields undefined, which QML paints black. Same trap ky.navidrome-remote
   // documents at Panel.qml:34.
-  readonly property color accent: Color.accent
+  readonly property color accent: Commons.Color.accent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
@@ -71,6 +83,9 @@ Panel {
   BarIconButton {
     id: button
     anchors.fill: parent
+    // Omarchy 4.5+: a zero-extent Panel still paints its button over neighbours,
+    // so idle must also hide the button itself.
+    visible: root.barButtonShown
     bar: root.bar
     // BarIconButton renders `iconComponent` through a Loader and hides the glyph
     // Text when it is non-null (BarIconButton.qml:32), so `text` must stay empty
@@ -94,6 +109,7 @@ Panel {
         // one thing worth knowing without opening the popout. Badge only while
         // paused: playing is the unremarkable state and deserves no ink.
         Text {
+          textFormat: Text.PlainText
           visible: kodi.count > 0 && kodi.paused
           anchors.right: parent.right
           anchors.bottom: parent.bottom
@@ -159,6 +175,7 @@ Panel {
               smooth: true
             }
             Text {
+              textFormat: Text.PlainText
               text: "Kodi"
               color: root.foreground
               font.family: root.fontFamily
@@ -167,6 +184,7 @@ Panel {
             }
             Item { Layout.fillWidth: true }
             Text {
+              textFormat: Text.PlainText
               // Under passthrough Kodi's own volume number is meaningless — the
               // amp owns the level and does not report it back — so showing
               // "100%" would be a lie. The buttons still work; only the readout
@@ -181,6 +199,7 @@ Panel {
 
           // Fault state, worded.
           Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
             visible: kodi.faulted
             text: "Not available — " + kodi.error + (kodi.stale ? " (showing last known)" : "")
@@ -192,6 +211,7 @@ Panel {
           // Both config faults get a next step. "bad config" means the file is
           // there but unusable, which is a different fix from "write one".
           Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
             visible: kodi.faulted && (kodi.error === "not configured" || kodi.error === "bad config")
             text: kodi.error === "not configured"
@@ -207,6 +227,7 @@ Panel {
           // auth failed is the one fault with a cause that is not in the config
           // file at all, so it names the setting rather than the file.
           Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
             visible: kodi.faulted && kodi.error === "auth failed"
             text: "Kodi refused the credentials. Check Settings → Services → Control: "
@@ -219,6 +240,7 @@ Panel {
           }
 
           Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
             visible: kodi.ok && kodi.count === 0
             text: "Nothing playing."
@@ -228,6 +250,7 @@ Panel {
 
           // Why a command did not take, stated rather than left to be guessed.
           Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
             visible: kodi.actionError !== ""
             text: "Command failed — " + kodi.actionError
@@ -270,6 +293,7 @@ Panel {
                 spacing: Style.space(3)
 
               Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: modelData.title
                 color: root.foreground
@@ -278,6 +302,7 @@ Panel {
                 wrapMode: Text.WordWrap
               }
               Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 visible: !!modelData.subtitle
                 text: modelData.subtitle || ""
@@ -287,6 +312,7 @@ Panel {
                 wrapMode: Text.WordWrap
               }
               Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 visible: !!modelData.source
                 // Host only. The backend never emits the stream URL: on this
@@ -300,7 +326,7 @@ Panel {
               // progress
               Rectangle {
                 Layout.fillWidth: true
-                height: Style.space(4)
+                Layout.preferredHeight: Style.space(4)
                 radius: height / 2
                 color: Qt.darker(root.foreground, 3.0)
                 Rectangle {
@@ -311,11 +337,12 @@ Panel {
                          ? parent.width * Math.min(1, root.livePos(modelData) / modelData.duration_sec)
                          : 0
                   // Match the 1 Hz tick so the bar creeps instead of stepping.
-                  Behavior on width { NumberAnimation { duration: 900; easing.type: Easing.Linear } }
+                  Behavior on width { NumberAnimation { duration: Style.duration(900); easing.type: Easing.Linear } }
                 }
               }
 
               Text {
+                textFormat: Text.PlainText
                 text: {
                   var d = modelData.duration_sec
                   var pos = root.livePos(modelData)
