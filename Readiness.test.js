@@ -134,4 +134,13 @@ const fastElapsed = fastSim.now - fastFrom
 assert.ok(fastElapsed >= 45000 && fastElapsed <= 45000 + 12000,
           "fast cadence drifted off real time: " + fastElapsed)
 
+// MAX_POLL_OVERRUN_MS must exceed KodiService.qml's 20s poll watchdog so a
+// watchdog-killed poll is credited as real elapsed time rather than a clock step.
+assert.ok(R.MAX_POLL_OVERRUN_MS > 20000,
+          "MAX_POLL_OVERRUN_MS must exceed 20s poll watchdog: " + R.MAX_POLL_OVERRUN_MS)
+const slowWatchdog = sim(cfg)
+slowWatchdog.fail(20000)
+slowWatchdog.fail(20000)
+assert.equal(slowWatchdog.state.failingMs, 25000)
+
 console.log("Readiness: all assertions passed")

@@ -13,9 +13,14 @@ import time
 import kodi
 
 
+def _emit_error(msg):
+    clean = kodi._clean_text(msg, kodi.MAX_ERROR_LEN) or "command failed"
+    print(json.dumps({"ok": False, "error": clean}))
+
+
 def main(argv):
     if len(argv) != 1:
-        print(json.dumps({"ok": False, "error": "usage: control.py <action>"}))
+        _emit_error("usage: control.py <action>")
         return 1
 
     action = argv[0]
@@ -23,26 +28,26 @@ def main(argv):
     try:
         ctl = kodi.load_config()
     except kodi.ConfigError as e:
-        print(json.dumps({"ok": False, "error": str(e)}))
+        _emit_error(str(e))
         return 1
 
     deadline = time.monotonic() + kodi.CONTROL_TOTAL_TIMEOUT
     try:
         kodi.control(ctl, action, deadline=deadline)
     except kodi.AuthFailed:
-        print(json.dumps({"ok": False, "error": "auth failed"}))
+        _emit_error("auth failed")
         return 1
     except kodi.EndpointRefused as e:
-        print(json.dumps({"ok": False, "error": str(e)}))
+        _emit_error(str(e))
         return 1
     except kodi.Unreachable as e:
-        print(json.dumps({"ok": False, "error": str(e)}))
+        _emit_error(str(e))
         return 1
     except (RuntimeError, ValueError) as e:
-        print(json.dumps({"ok": False, "error": str(e)}))
+        _emit_error(str(e))
         return 1
     except Exception:
-        print(json.dumps({"ok": False, "error": "command failed"}))
+        _emit_error("command failed")
         return 1
 
     print(json.dumps({"ok": True, "error": ""}))

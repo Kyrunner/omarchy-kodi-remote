@@ -18,11 +18,11 @@
 // scheduled interval instead of an arbitrary jump -- forward steps cannot
 // manufacture a fault, backward steps cannot hide one.
 
-// A poll against an unreachable host blocks until the backend's own HTTP
-// timeout (10s) before it reports failure, so the real gap between two
-// failures is the scheduled delay plus that, plus process spawn overhead.
+// A poll against an unreachable host can block up to backend.sh's 15s ceiling
+// and KodiService.qml's 20s poll watchdog before reporting failure, so the real
+// gap between two failures is the scheduled delay plus up to 20s plus overhead.
 // Anything past this is a clock step or a suspend, not a slow poll.
-var MAX_POLL_OVERRUN_MS = 15000
+var MAX_POLL_OVERRUN_MS = 25000
 
 function initialState() {
   return { failingMs: null, faulted: false, nextDelayMs: 0, lastEventMs: null, scheduledMs: 0 }
@@ -73,5 +73,9 @@ function decide(state, event, nowMs, config) {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { initialState: initialState, decide: decide }
+  module.exports = {
+    MAX_POLL_OVERRUN_MS: MAX_POLL_OVERRUN_MS,
+    initialState: initialState,
+    decide: decide
+  }
 }

@@ -8,10 +8,56 @@
 var ARTWORK_RETRY_COOLDOWN_MS = 60000
 var POSTER_MAP_TTL_MS = 3600000
 var MAX_POSTER_MAP_ENTRIES = 32
+var MAX_PLAYERS = 4
+var MAX_TITLE_LEN = 200
+var MAX_SUBTITLE_LEN = 200
+var MAX_TYPE_LEN = 32
+var MAX_SOURCE_LEN = 128
+var MAX_ERROR_LEN = 160
+var MAX_DURATION_SECS = 86400 * 30
+
+var LOCAL_POSTER_RE = /^file:\/\/\/[^\x00-\x1f?#]+\/[0-9a-f]{32}\.(jpg|png|webp|gif)$/
+var POSTER_KEY_RE = /^[0-9a-f]{32}$/
+
+function hasOwn(obj, key) {
+  return !!obj && Object.prototype.hasOwnProperty.call(obj, key)
+}
+
+function safePosterKey(k) {
+  return (typeof k === "string" && POSTER_KEY_RE.test(k)) ? k : ""
+}
 
 function safeLocalPoster(u) {
-  if (typeof u !== "string") return ""
-  return u.indexOf("file:///") === 0 ? u : ""
+  if (typeof u !== "string" || u.length > 4096) return ""
+  if (!LOCAL_POSTER_RE.test(u)) return ""
+  var lower = u.toLowerCase()
+  if (
+    lower.indexOf("..") !== -1
+    || lower.indexOf("%2e") !== -1
+    || lower.indexOf("%2f") !== -1
+    || lower.indexOf("%5c") !== -1
+    || lower.indexOf("\\") !== -1
+  ) {
+    return ""
+  }
+  return u
+}
+
+function cleanText(v, maxLen) {
+  if (v === null || v === undefined) return ""
+  var s = String(v).replace(/[\r\n\t]+/g, " ").replace(/[\x00-\x1f\x7f]/g, "")
+  s = s.replace(/\s+/g, " ").trim()
+  if (s.length > maxLen) s = s.slice(0, maxLen)
+  return s
+}
+
+function clampInt(v, lo, hi) {
+  if (typeof v === "boolean") return lo
+  var n = Math.floor(Number(v))
+  if (!isFinite(n)) return lo
+  if (n < lo) return lo
+  if (n > hi) return hi
+  return n
 }
 
 function copyObj(src) {
@@ -29,8 +75,21 @@ function clonePosterMap(src) {
   if (!src) return out
   var keys = Object.keys(src)
   for (var i = 0; i < keys.length; i++) {
-    var k = keys[i]
+    var k = safePosterKey(keys[i])
+    if (!k) continue
     out[k] = { uri: src[k].uri, seenMs: src[k].seenMs }
+  }
+  return out
+}
+
+function cloneFailedMap(src) {
+  var out = {}
+  if (!src) return out
+  var keys = Object.keys(src)
+  for (var i = 0; i < keys.length; i++) {
+    var k = safePosterKey(keys[i])
+    if (!k) continue
+    out[k] = src[k]
   }
   return out
 }
@@ -52,7 +111,7 @@ function cloneState(s) {
     artworkAttemptedKeys: s.artworkAttemptedKeys ? s.artworkAttemptedKeys.slice() : [],
     lastArtworkDoneMs: s.lastArtworkDoneMs || 0,
     posterMap: clonePosterMap(s.posterMap),
-    failedPosterAt: copyObj(s.failedPosterAt)
+    failedPosterAt: cloneFailedMap(s.failedPosterAt)
   }
 }
 
@@ -106,7 +165,7 @@ function pruneCaches(s, nowMs) {
   for (var i = 0; i < failedKeys.length; i++) {
     var fk = failedKeys[i]
     var ts = s.failedPosterAt[fk]
-    if (!isFinite(ts) || nowMs - ts >= ARTWORK_RETRY_COOLDOWN_MS || nowMs < ts) {
+    if (!safePosterKey(fk) || !isFinite(ts) || nowMs - ts >= ARTWORK_RETRY_COOLDOWN_MS || nowMs < ts) {
       delete s.failedPosterAt[fk]
     }
   }
@@ -116,7 +175,14 @@ function pruneCaches(s, nowMs) {
   for (var j = 0; j < mapKeys.length; j++) {
     var mk = mapKeys[j]
     var entry = s.posterMap[mk]
-    if (!entry || !safeLocalPoster(entry.uri) || nowMs - entry.seenMs >= POSTER_MAP_TTL_MS) {
+    if (
+      !safePosterKey(mk)
+      || !entry
+      || !safeLocalPoster(entry.uri)
+      || !isFinite(entry.seenMs)
+      || nowMs < entry.seenMs
+      || nowMs - entry.seenMs >= POSTER_MAP_TTL_MS
+    ) {
       delete s.posterMap[mk]
     } else {
       live.push({ key: mk, seenMs: entry.seenMs })
@@ -134,13 +200,14 @@ function eligiblePendingKeys(s, players, nowMs) {
   if (!Array.isArray(players)) return []
   var out = []
   var seen = {}
-  for (var i = 0; i < players.length; i++) {
+  var limit = Math.min(players.length, MAX_PLAYERS)
+  for (var i = 0; i < limit; i++) {
     var p = players[i]
     if (!p || !p.poster_pending) continue
-    var key = typeof p.poster_key === "string" ? p.poster_key : ""
-    if (!key || seen[key]) continue
+    var key = safePosterKey(p.poster_key)
+    if (!key || hasOwn(seen, key)) continue
     if (safeLocalPoster(p.poster_url) !== "") continue
-    var failedAt = s.failedPosterAt[key]
+    var failedAt = hasOwn(s.failedPosterAt, key) ? s.failedPosterAt[key] : undefined
     if (failedAt !== undefined && nowMs >= failedAt && (nowMs - failedAt) < ARTWORK_RETRY_COOLDOWN_MS) {
       continue
     }
@@ -153,12 +220,21 @@ function eligiblePendingKeys(s, players, nowMs) {
 function normalizePlayers(rawPlayers, s, nowMs) {
   var list = Array.isArray(rawPlayers) ? rawPlayers : []
   var out = []
-  for (var i = 0; i < list.length; i++) {
+  for (var i = 0; i < list.length && out.length < MAX_PLAYERS; i++) {
     var src = list[i]
     if (!src || typeof src !== "object") continue
     var p = copyObj(src)
-    var key = typeof p.poster_key === "string" ? p.poster_key : ""
+    p.title = cleanText(p.title, MAX_TITLE_LEN) || "Unknown"
+    p.subtitle = cleanText(p.subtitle, MAX_SUBTITLE_LEN)
+    p.type = cleanText(p.type, MAX_TYPE_LEN)
+    p.source = cleanText(p.source, MAX_SOURCE_LEN)
+    p.position_sec = clampInt(p.position_sec, 0, MAX_DURATION_SECS)
+    p.duration_sec = clampInt(p.duration_sec, 0, MAX_DURATION_SECS)
+    p.paused = !!p.paused
+
+    var key = safePosterKey(p.poster_key)
     var uri = safeLocalPoster(p.poster_url)
+    var cachedEntry = (key !== "" && hasOwn(s.posterMap, key)) ? s.posterMap[key] : null
     if (uri !== "") {
       p.poster_url = uri
       p.poster_pending = false
@@ -167,12 +243,14 @@ function normalizePlayers(rawPlayers, s, nowMs) {
         delete s.failedPosterAt[key]
       }
     } else if (
-      key !== ""
-      && s.posterMap[key]
+      cachedEntry
+      && safeLocalPoster(cachedEntry.uri) !== ""
       && s.lastArtworkDoneMs >= s.pollStartedMs
-      && (nowMs - s.posterMap[key].seenMs) < POSTER_MAP_TTL_MS
+      && isFinite(cachedEntry.seenMs)
+      && nowMs >= cachedEntry.seenMs
+      && (nowMs - cachedEntry.seenMs) < POSTER_MAP_TTL_MS
     ) {
-      p.poster_url = s.posterMap[key].uri
+      p.poster_url = cachedEntry.uri
       p.poster_pending = false
     } else {
       p.poster_url = ""
@@ -190,14 +268,17 @@ function mergePosters(currentPlayers, resolvedPosters) {
   }
   var changed = false
   var next = []
-  for (var i = 0; i < currentPlayers.length; i++) {
+  var limit = Math.min(currentPlayers.length, MAX_PLAYERS)
+  for (var i = 0; i < limit; i++) {
     var p = currentPlayers[i]
     if (!p || typeof p !== "object") {
       next.push(p)
       continue
     }
-    var key = typeof p.poster_key === "string" ? p.poster_key : ""
-    var resolved = key !== "" ? safeLocalPoster(resolvedPosters[key]) : ""
+    var key = safePosterKey(p.poster_key)
+    var resolved = (key !== "" && hasOwn(resolvedPosters, key))
+      ? safeLocalPoster(resolvedPosters[key])
+      : ""
     if (resolved !== "" && p.poster_url !== resolved) {
       var updated = copyObj(p)
       updated.poster_url = resolved
@@ -254,8 +335,24 @@ function controlFinished(state) {
   return { state: s, restartSettle: true }
 }
 
+function controlTimedOut(state) {
+  var s = cloneState(state || initialState())
+  s.controlInFlight = false
+  s.settlePending = true
+  s.controlEpoch += 1
+  return { state: s, restartSettle: true }
+}
+
 function pollStreamFinished(state, rawText, nowMs) {
   var s = cloneState(state || initialState())
+  if (s.pollStreamDone) {
+    return {
+      state: s,
+      publish: false,
+      startPoll: false,
+      startArtwork: false
+    }
+  }
   s.pollStreamDone = true
 
   var stale = s.pollStartedEpoch < s.controlEpoch
@@ -290,10 +387,10 @@ function pollStreamFinished(state, rawText, nowMs) {
     try {
       var d = JSON.parse(raw)
       ok = !!(d && d.ok)
-      error = d && d.error ? String(d.error) : ""
+      error = d && d.error ? cleanText(d.error, MAX_ERROR_LEN) : ""
       if (ok) {
         players = normalizePlayers(d.players, s, nowMs)
-        volume = d.volume || 0
+        volume = clampInt(d.volume, 0, 100)
         muted = !!d.muted
         passthrough = !!d.passthrough
         pruneCaches(s, nowMs)
@@ -340,8 +437,49 @@ function pollExited(state, nowMs) {
   return { state: s, startPoll: false }
 }
 
+function pollTimedOut(state, nowMs) {
+  var s = cloneState(state || initialState())
+  if (canStartPoll(s)) {
+    return { state: s, publish: false, startPoll: false }
+  }
+  var stale = s.pollStartedEpoch < s.controlEpoch
+  s.pollRunning = false
+  s.pollExited = true
+  s.pollStreamDone = true
+
+  var startPoll = false
+  if (s.pollPending) {
+    beginPoll(s, nowMs)
+    startPoll = true
+  }
+
+  if (stale) {
+    return { state: s, publish: false, startPoll: startPoll }
+  }
+
+  return {
+    state: s,
+    publish: true,
+    ok: false,
+    error: "timed out",
+    players: null,
+    volume: 0,
+    muted: false,
+    passthrough: false,
+    startPoll: startPoll
+  }
+}
+
 function artworkStreamFinished(state, rawText, currentPlayers, nowMs) {
   var s = cloneState(state || initialState())
+  if (s.artworkStreamDone) {
+    return {
+      state: s,
+      playersChanged: false,
+      players: currentPlayers || [],
+      startArtwork: false
+    }
+  }
   s.artworkStreamDone = true
   s.lastArtworkDoneMs = nowMs
 
@@ -353,7 +491,8 @@ function artworkStreamFinished(state, rawText, currentPlayers, nowMs) {
       if (d && d.ok && d.posters && typeof d.posters === "object") {
         var keys = Object.keys(d.posters)
         for (var i = 0; i < keys.length; i++) {
-          var k = keys[i]
+          var k = safePosterKey(keys[i])
+          if (!k) continue
           var uri = safeLocalPoster(d.posters[k])
           if (uri !== "") {
             resolved[k] = uri
@@ -368,8 +507,8 @@ function artworkStreamFinished(state, rawText, currentPlayers, nowMs) {
   }
 
   for (var j = 0; j < s.artworkAttemptedKeys.length; j++) {
-    var attempted = s.artworkAttemptedKeys[j]
-    if (!resolved[attempted]) {
+    var attempted = safePosterKey(s.artworkAttemptedKeys[j])
+    if (attempted && !hasOwn(resolved, attempted)) {
       s.failedPosterAt[attempted] = nowMs
     }
   }
@@ -410,19 +549,53 @@ function artworkExited(state, currentPlayers, nowMs) {
   return { state: s, startArtwork: false }
 }
 
+function artworkTimedOut(state, currentPlayers, nowMs) {
+  var s = cloneState(state || initialState())
+  if (canStartArtwork(s)) {
+    return { state: s, startArtwork: false }
+  }
+  s.artworkRunning = false
+  s.artworkExited = true
+  s.artworkStreamDone = true
+  s.lastArtworkDoneMs = nowMs
+
+  for (var j = 0; j < s.artworkAttemptedKeys.length; j++) {
+    var attempted = safePosterKey(s.artworkAttemptedKeys[j])
+    if (attempted) {
+      s.failedPosterAt[attempted] = nowMs
+    }
+  }
+  s.artworkAttemptedKeys = []
+  pruneCaches(s, nowMs)
+
+  var pending = eligiblePendingKeys(s, currentPlayers, nowMs)
+  if (pending.length > 0) {
+    beginArtwork(s, pending)
+    return { state: s, startArtwork: true }
+  }
+  return { state: s, startArtwork: false }
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     ARTWORK_RETRY_COOLDOWN_MS: ARTWORK_RETRY_COOLDOWN_MS,
     POSTER_MAP_TTL_MS: POSTER_MAP_TTL_MS,
     MAX_POSTER_MAP_ENTRIES: MAX_POSTER_MAP_ENTRIES,
+    MAX_PLAYERS: MAX_PLAYERS,
     safeLocalPoster: safeLocalPoster,
+    safePosterKey: safePosterKey,
+    canStartPoll: canStartPoll,
+    canStartArtwork: canStartArtwork,
     initialState: initialState,
     requestRefresh: requestRefresh,
     controlStarted: controlStarted,
     controlFinished: controlFinished,
+    controlTimedOut: controlTimedOut,
     pollStreamFinished: pollStreamFinished,
     pollExited: pollExited,
+    pollTimedOut: pollTimedOut,
     artworkStreamFinished: artworkStreamFinished,
-    artworkExited: artworkExited
+    artworkExited: artworkExited,
+    artworkTimedOut: artworkTimedOut
   }
 }

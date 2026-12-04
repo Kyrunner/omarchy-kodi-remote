@@ -36,12 +36,18 @@ put a working credential into stdout, into any shell that runs `backend.sh` by h
 whatever collects Quickshell's logs.
 
 Credentials reach the Python helpers through the config file *path* (`OMARCHY_KODI_CONFIG`), never
-through argv, so they never appear in `ps` for other users on the box. Plain `http://` is allowed
-only when the actual connected address is private or loopback (enforced on the socket before any
-Basic-auth header is sent); any public destination requires `https://`. Redirects are never
-followed, JSON-RPC replies over 4 MiB are refused before parsing, every request enforces a single
-whole-request wall-clock deadline (rather than a per-read socket timeout that a slow trickle could
-stretch), and `backend.sh` wraps each worker with a hard `timeout` ceiling.
+through argv, so they never appear in `ps` for other users on the box. Config loading refuses
+non-regular files (opened with `O_NONBLOCK`), files over 64 KiB, embedded credentials, query/fragment
+parts, invalid ports, and control characters. Plain `http://` is allowed only when the actual
+connected address is an RFC 1918 LAN, IPv6 ULA, or loopback address — explicitly excluding
+link-local (`169.254.0.0/16`, `fe80::/10`) and CGNAT (`100.64.0.0/10`) ranges — enforced on the
+socket before any Basic-auth header is sent; any other destination requires `https://`. Environment
+proxies are disabled (`ProxyHandler({})`), redirects are never followed, JSON-RPC replies over
+4 MiB are refused before parsing, every request enforces a single whole-request wall-clock deadline
+covering **DNS resolution, TCP connect, TLS handshake, response headers, and body**, `backend.sh`
+wraps each worker with a hard `timeout` ceiling (15s poll, 10s artwork, 20s control), and
+`KodiService.qml` guards each child process with a slightly longer QML watchdog timer (20s poll,
+15s artwork, 25s control) plus exit recovery.
 
 ## Backend, without the bar
 
@@ -54,14 +60,17 @@ can only be checked by eye on the owner's screen.
 ./backend.sh control playpause    # playpause next previous stop back30 fwd30 volup voldown mute
 ```
 
-```
-{"ok":true,"error":"","volume":100,"muted":false,"players":[
+```json
+{"ok":true,"error":"","volume":100,"muted":false,"passthrough":false,"players":[
   {"playerid":1,"type":"video","title":"Bionic Beauty","subtitle":"The Bionic Woman · S01E07",
-   "position_sec":393,"duration_sec":3009,"paused":false,"source":"media.example.lan:8096"}]}
+   "position_sec":393,"duration_sec":3009,"paused":false,"source":"media.example.lan:8096",
+   "poster_url":"","poster_key":"","poster_pending":false}]}
 ```
 
 Faults are distinct and each names its own fix: `not configured`, `bad config`, `auth failed`,
-`unreachable`, `timed out`, `http <code>`, `bad response`, `nothing is playing`.
+`unreachable`, `timed out`, `http <code>`, `bad response`, `nothing is playing`,
+`command rejected`, `unknown action`, `redirected`, `response too large`, or a destination policy
+refusal.
 
 ## Install on a new machine
 
@@ -70,7 +79,7 @@ Requires Omarchy 4 ("Quattro", Quickshell bar).
 ```bash
 # 1. Drop the plugin in place (dir name MUST be the manifest id)
 mkdir -p ~/.config/omarchy/plugins
-cp -r kodi-remote ~/.config/omarchy/plugins/ky.kodi-remote
+cp -r omarchy-kodi-remote ~/.config/omarchy/plugins/ky.kodi-remote
 
 # 2. Config — mode 600, outside the plugin dir so credentials are never in the repo
 mkdir -p ~/.config/omarchy-kodi
@@ -94,10 +103,10 @@ Kodi wraps every art path in its own proxy scheme with the real location percent
 image://http%3a%2f%2fhost%2fItems%2f<id>%2fImages%2fPrimary%2f0%3fFormat%3doriginal/
 ```
 
-so `_poster_url()` strips the `image://` prefix and Kodi's trailing slash, decodes what remains, and
-keeps only `http(s)` results. That last guard matters: a Kodi with a local library reports art as
-`/storage/…`, `smb://` or a bare `DefaultVideo.png`, which yield no thumbnail rather than a broken
-one.
+so `_poster_url()` strips the `image://` prefix and Kodi's trailing slash (percent-decoding only
+when `image://` was present), caps URL length at 4096 bytes, and keeps only `http(s)` results. That
+last guard matters: a Kodi with a local library reports art as `/storage/…`, `smb://` or a bare
+`DefaultVideo.png`, which yield no thumbnail rather than a broken one.
 
 `maxHeight=180` is appended, guarded on the `/Images/` route so a non-Jellyfin source passes through
 untouched. Kodi hands out `Format=original`, which on this library is a 249KB poster; the same image
@@ -106,23 +115,41 @@ with `maxHeight` is 23KB.
 **Qt never fetches posters over the network, and polls never wait on optional artwork.** `poll.py`
 publishes playback and volume state immediately using only local cache lookups (`kodi.cached_poster()`);
 uncached allowed posters are marked pending for a separate bounded artwork worker
-(`backend.sh artwork` / `artwork.py`), which validates and downloads them independently through
-`kodi.fetch_poster()`, caches up to 16 verified raster images (JPEG/PNG/WebP/GIF) in a private
-`0700` runtime/cache directory, and merges local `file:///` URIs into the active players without
-delaying or faulting control state (`Panel.qml` refuses any non-`file:///` scheme):
+(`backend.sh artwork` / `artwork.py`), which validates, sanitizes, and downloads them independently
+through `kodi.fetch_poster()`, caches up to 16 sanitized static images / 8 MiB total (`1h` TTL) in a
+private `0700` runtime/cache directory (verified via `O_DIRECTORY | O_NOFOLLOW` + `fstat`/`fchmod`,
+`0600` temp files via `fchmod`, sibling extension cleanup on replace), and merges local `file:///`
+URIs into the active players without delaying or faulting control state (`Panel.qml` and
+`PollState.js` only accept `/^file:\/\/\/[^\x00-\x1f?#]+\/[0-9a-f]{32}\.(jpg|png|webp|gif)$/` with
+traversal sequences rejected):
 
 - **Destination allowlist:** posters are fetched only from the configured Kodi origin, the active
-  stream's origin when it resolves strictly to a LAN address (excluding link-local metadata ranges
-  and remote loopback), or optional explicit `"poster_origins": ["https://..."]` entries in
-  `config.json`. Plain `http://` still requires private/loopback addresses and refuses proxies.
+  stream's origin when it resolves strictly to an RFC 1918 LAN or IPv6 ULA address (excluding
+  link-local metadata `169.254.0.0/16`/`fe80::/10`, CGNAT `100.64.0.0/10`, and remote loopback), or
+  optional explicit `"poster_origins": ["https://..."]` entries in `config.json`. Plain `http://`
+  requires RFC 1918 / ULA / loopback addresses, and all proxies are disabled.
 - **No credentials, no redirects:** Kodi Basic-auth headers are never sent on poster requests, URLs
   with embedded credentials are refused, and 3xx redirects are rejected.
-- **Byte, dimension, and time caps:** downloads are capped at 1 MiB and a 3s whole-request deadline
-  (6s total worker budget, 10s `backend.sh` wall-clock cap). Before caching — and again before
-  serving any cached file to Qt — raster headers (JPEG/PNG/WebP/GIF) are parsed without
-  decompressing pixel data and refused if non-raster, malformed, wider/taller than 2048 px, over
-  4 Mi pixels, or over 16 MiB of decoded pixel memory, so Qt never decodes an oversized image or
-  decompression bomb. `Panel.qml` also caps both `sourceSize.width` and `sourceSize.height`.
+- **Byte, dimension, time caps, and full static image sanitization:** downloads are capped at 1 MiB
+  and a 3s whole-request deadline (6s total worker budget, 10s `backend.sh` wall-clock cap, 15s QML
+  watchdog). Before caching — and again before serving any cached file to Qt (automatically evicting
+  legacy unstripped or corrupt entries) — every poster is strictly validated and rebuilt as a clean
+  **static** image bounded to `2048 px` per side, `4,194,304` pixels, and `16 MiB` decoded memory:
+  - **PNG:** verifies CRC32 on every kept chunk, enforces valid `(color_type, bit_depth)` and
+    `PLTE`/`tRNS` rules, rejects APNG (`acTL`/`fcTL`/`fdAT`), stream-decompresses contiguous `IDAT`
+    bounded to the exact expected raw scanline size (non-interlaced and Adam7), requires `IEND` with
+    no trailing bytes, and rebuilds with only `IHDR`/`PLTE`/`tRNS`/`IDAT`/`IEND` (stripping all
+    `tEXt`/`zTXt`/`iTXt`/`iCCP`/`eXIf`/`pHYs` metadata).
+  - **JPEG:** restricts SOF to 8-bit standard DCT (`SOF0`/`SOF1`/`SOF2`), walks every scan through
+    `EOI` (max 16 scans, no `DNL`, no trailing bytes), strips all `APP*` and `COM` segments, and
+    rebuilds clean JPEG bytes.
+  - **WebP:** enforces exact RIFF length, rejects animated WebP (`VP8X` anim flag, `ANIM`, `ANMF`),
+    verifies bitstream dimensions match `VP8X` canvas dimensions, strips all `ICCP`/`EXIF`/`XMP `/
+    unknown chunks, and rebuilds a clean `VP8 `/`VP8L` or `VP8X(alpha-only)+ALPH+VP8 ` container.
+  - **GIF:** rejects animated/multi-frame GIFs, validates `2 <= lzw_min_code <= 8`, strips all
+    extensions except at most one 4-byte Graphic Control Extension (`0xF9`), requires `0x3B` with no
+    trailing bytes, and rebuilds clean static GIF bytes.
+  `Panel.qml` also caps both `sourceSize.width` and `sourceSize.height`.
 
 > **Editing `Panel.qml` requires `omarchy-restart-shell`.** Plugin hot-reload picks up `backend.sh`
 > and the Python helpers but keeps serving a cached compile of the QML — the edit appears to do
@@ -175,6 +202,7 @@ Three quirks cost a debugging round each and are worth knowing before "fixing" t
 - `kodi.py` is deliberately a self-contained copy rather than an import from `ky.navidrome-remote`.
   Plugins are installed and updated independently, so a cross-plugin import turns uninstalling one
   into a silent break of the other.
+
 ## Preview image
 
 `preview.png` shows *Night of the Living Dead* (1968), which is in the public domain in the US — its

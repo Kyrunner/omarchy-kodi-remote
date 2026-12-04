@@ -53,18 +53,18 @@ run_bounded() {
 case "${1:-poll}" in
   poll)
     run_bounded 15 '{"ok":false,"error":"timed out","players":[]}' \
-      python3 "$DIR/poll.py"
+      python3 -B "$DIR/poll.py"
     exit $?
     ;;
   artwork)
     run_bounded 10 '{"ok":false,"error":"timed out","posters":{}}' \
-      python3 "$DIR/artwork.py"
+      python3 -B "$DIR/artwork.py"
     exit $?
     ;;
   control)
     [ $# -eq 2 ] || { printf '{"ok":false,"error":"usage: control <action>"}\n'; exit 1; }
     run_bounded 20 '{"ok":false,"error":"timed out"}' \
-      python3 "$DIR/control.py" "$2"
+      python3 -B "$DIR/control.py" "$2"
     exit $?
     ;;
   *)

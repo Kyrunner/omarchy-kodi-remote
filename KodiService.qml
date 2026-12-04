@@ -24,6 +24,7 @@ Item {
   // rather than letting a second click race the first.
   property string busyKey: ""
   property string actionError: ""
+  property bool actionStreamHandled: true
 
   // True only once a failure has persisted past the grace window, or when the
   // problem is a configuration one, which is never transient. Panels render
@@ -42,9 +43,10 @@ Item {
   readonly property bool paused: current ? !!current.paused : false
 
   readonly property string barSummary: {
-    if (!ok) return error
-    if (count === 0) return "nothing playing"
-    return current.title + (svc.paused ? " (paused)" : "")
+    var raw = !ok
+      ? error
+      : (count === 0 ? "nothing playing" : ((current.title || "") + (svc.paused ? " (paused)" : "")))
+    return String(raw || "").replace(/[<>]/g, "")
   }
 
   // Coordinates polls, post-control refreshes, and optional artwork fetches.
@@ -59,6 +61,7 @@ Item {
       if (!running) {
         var res = PollState.pollExited(svc.coord, Date.now())
         svc.coord = res.state
+        if (PollState.canStartPoll(svc.coord)) pollWatchdog.stop()
         if (res.startPoll) Qt.callLater(svc.launchPoll)
       }
     }
@@ -66,6 +69,7 @@ Item {
       onStreamFinished: {
         var res = PollState.pollStreamFinished(svc.coord, this.text || "", Date.now())
         svc.coord = res.state
+        if (PollState.canStartPoll(svc.coord)) pollWatchdog.stop()
         if (res.publish) {
           svc.ok = res.ok
           svc.error = res.error
@@ -99,6 +103,7 @@ Item {
       if (!running) {
         var res = PollState.artworkExited(svc.coord, svc.players, Date.now())
         svc.coord = res.state
+        if (PollState.canStartArtwork(svc.coord)) artworkWatchdog.stop()
         if (res.startArtwork) Qt.callLater(svc.launchArtwork)
       }
     }
@@ -108,6 +113,7 @@ Item {
           svc.coord, this.text || "", svc.players, Date.now()
         )
         svc.coord = res.state
+        if (PollState.canStartArtwork(svc.coord)) artworkWatchdog.stop()
         if (res.playersChanged) {
           svc.players = res.players
         }
@@ -119,8 +125,17 @@ Item {
   Process {
     id: action
     running: false
+    onRunningChanged: {
+      if (!running && !svc.actionStreamHandled) {
+        actionExitRecovery.restart()
+      }
+    }
     stdout: StdioCollector {
       onStreamFinished: {
+        if (svc.actionStreamHandled) return
+        svc.actionStreamHandled = true
+        actionWatchdog.stop()
+        actionExitRecovery.stop()
         var raw = this.text ? this.text.trim() : ""
         var good = false, msg = "failed"
         try { let d = JSON.parse(raw); good = !!d.ok; msg = d.error || "failed" } catch (e) {}
@@ -133,11 +148,77 @@ Item {
         // Deferred, not immediate: Kodi ACKs a command before it has applied it.
         // Polling straight away reads the PRE-command state, so a mute toggle
         // renders as "still unmuted" and the next poll flips it a beat later.
-        // Measured on Kodi 21.3 (Amlogic) 2026-08-13.
         var res = PollState.controlFinished(svc.coord)
         svc.coord = res.state
         if (res.restartSettle) settle.restart()
       }
+    }
+  }
+
+  // Watchdogs set slightly above backend.sh's timeout ceilings (15s/10s/20s)
+  // so a wedged child process or missed stream signal can never leave polling,
+  // artwork fetching, or transport buttons permanently locked.
+  Timer {
+    id: pollWatchdog
+    interval: 20000
+    repeat: false
+    onTriggered: {
+      poll.running = false
+      var res = PollState.pollTimedOut(svc.coord, Date.now())
+      svc.coord = res.state
+      if (res.publish) {
+        svc.ok = false
+        svc.error = res.error
+        svc.stale = svc.count > 0
+        readiness.failed()
+      }
+      if (res.startPoll) Qt.callLater(svc.launchPoll)
+    }
+  }
+
+  Timer {
+    id: artworkWatchdog
+    interval: 15000
+    repeat: false
+    onTriggered: {
+      artwork.running = false
+      var res = PollState.artworkTimedOut(svc.coord, svc.players, Date.now())
+      svc.coord = res.state
+      if (res.startArtwork) Qt.callLater(svc.launchArtwork)
+    }
+  }
+
+  Timer {
+    id: actionWatchdog
+    interval: 25000
+    repeat: false
+    onTriggered: {
+      if (svc.actionStreamHandled && !action.running && svc.busyKey === "") return
+      svc.actionStreamHandled = true
+      actionExitRecovery.stop()
+      action.running = false
+      svc.busyKey = ""
+      svc.actionError = "timed out"
+      var res = PollState.controlTimedOut(svc.coord)
+      svc.coord = res.state
+      if (res.restartSettle) settle.restart()
+    }
+  }
+
+  // Recovers if the action process exits without StdioCollector.onStreamFinished.
+  Timer {
+    id: actionExitRecovery
+    interval: 250
+    repeat: false
+    onTriggered: {
+      if (svc.actionStreamHandled) return
+      svc.actionStreamHandled = true
+      actionWatchdog.stop()
+      svc.busyKey = ""
+      svc.actionError = "failed"
+      var res = PollState.controlFinished(svc.coord)
+      svc.coord = res.state
+      if (res.restartSettle) settle.restart()
     }
   }
 
@@ -151,11 +232,17 @@ Item {
   }
 
   function launchPoll() {
-    if (!poll.running) poll.running = true
+    if (!poll.running) {
+      pollWatchdog.restart()
+      poll.running = true
+    }
   }
 
   function launchArtwork() {
-    if (!artwork.running) artwork.running = true
+    if (!artwork.running) {
+      artworkWatchdog.restart()
+      artwork.running = true
+    }
   }
 
   function requestPoll(kind) {
@@ -170,10 +257,13 @@ Item {
     if (action.running || busyKey !== "") return
     busyKey = String(act)
     actionError = ""
+    actionStreamHandled = false
+    actionExitRecovery.stop()
     var res = PollState.controlStarted(coord)
     coord = res.state
     if (res.stopSettle) settle.stop()
     action.command = ["bash", pluginDir + "/backend.sh", "control", String(act)]
+    actionWatchdog.restart()
     action.running = true
   }
 

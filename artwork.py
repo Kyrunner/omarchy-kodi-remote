@@ -17,7 +17,7 @@ import time
 import kodi
 
 # Bound how many active players one artwork run will inspect.
-MAX_ARTWORK_PLAYERS = 4
+MAX_ARTWORK_PLAYERS = kodi.MAX_PLAYERS
 
 
 def fetch_active_posters(ctl, deadline=None):
@@ -43,19 +43,18 @@ def fetch_active_posters(ctl, deadline=None):
         if run_deadline - time.monotonic() <= 0:
             break
         try:
-            item = (
-                kodi.rpc(
-                    ctl,
-                    "Player.GetItem",
-                    {
-                        "playerid": pid,
-                        "properties": ["file", "art", "thumbnail"],
-                    },
-                    timeout=kodi.POLL_TIMEOUT,
-                    deadline=run_deadline,
-                ).get("result")
-                or {}
-            ).get("item") or {}
+            res = kodi.rpc(
+                ctl,
+                "Player.GetItem",
+                {
+                    "playerid": pid,
+                    "properties": ["file", "art", "thumbnail"],
+                },
+                timeout=kodi.POLL_TIMEOUT,
+                deadline=run_deadline,
+            ).get("result")
+            raw_item = res.get("item") if isinstance(res, dict) else None
+            item = raw_item if isinstance(raw_item, dict) else {}
         except Exception:
             continue
 
@@ -67,11 +66,12 @@ def fetch_active_posters(ctl, deadline=None):
             continue
         seen_keys.add(key)
 
+        stream_url = item.get("file") if isinstance(item.get("file"), str) else None
         try:
             uri = kodi.fetch_poster(
                 ctl,
                 url,
-                stream_url=item.get("file"),
+                stream_url=stream_url,
                 timeout=kodi.POSTER_TIMEOUT,
                 deadline=run_deadline,
             )
@@ -83,27 +83,32 @@ def fetch_active_posters(ctl, deadline=None):
     return posters
 
 
+def _emit_error(msg):
+    clean = kodi._clean_text(msg, kodi.MAX_ERROR_LEN) or "bad response"
+    print(json.dumps({"ok": False, "error": clean, "posters": {}}))
+
+
 def main():
     try:
         ctl = kodi.load_config()
     except kodi.ConfigError as e:
-        print(json.dumps({"ok": False, "error": str(e), "posters": {}}))
+        _emit_error(str(e))
         return 1
 
     deadline = time.monotonic() + kodi.POSTER_TOTAL_TIMEOUT
     try:
         posters = fetch_active_posters(ctl, deadline=deadline)
     except kodi.AuthFailed:
-        print(json.dumps({"ok": False, "error": "auth failed", "posters": {}}))
+        _emit_error("auth failed")
         return 1
     except kodi.EndpointRefused as e:
-        print(json.dumps({"ok": False, "error": str(e), "posters": {}}))
+        _emit_error(str(e))
         return 1
     except kodi.Unreachable as e:
-        print(json.dumps({"ok": False, "error": str(e), "posters": {}}))
+        _emit_error(str(e))
         return 1
     except Exception:
-        print(json.dumps({"ok": False, "error": "bad response", "posters": {}}))
+        _emit_error("bad response")
         return 1
 
     print(

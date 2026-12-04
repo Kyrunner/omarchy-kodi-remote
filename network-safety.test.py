@@ -37,11 +37,11 @@ import artwork  # noqa: E402
 import kodi  # noqa: E402
 import poll  # noqa: E402
 
-# Minimal valid 1x1 PNG (67 bytes).
+# Minimal valid 1x1 red RGB PNG (67 bytes, verified CRC32 on every chunk).
 TINY_PNG = (
     b"\x89PNG\r\n\x1a\n"
     b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
-    b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+    b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef"
     b"\x00\x00\x00\x00IEND\xaeB`\x82"
 )
 
@@ -51,73 +51,141 @@ def _png_chunk(chunk_type, payload):
     return struct.pack(">I", len(payload)) + chunk_type + payload + struct.pack(">I", crc)
 
 
-def _make_png(width, height, bit_depth=8, color_type=2, extra_chunks=()):
-    ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, 0)
-    idat = zlib.compress(b"\x00\x00\x00\x00")
+def _make_png(
+    width,
+    height,
+    bit_depth=8,
+    color_type=2,
+    interlace=0,
+    extra_chunks=(),
+    post_idat_chunks=(),
+    valid_idat=True,
+    idat_raw=None,
+    trailing=b"",
+):
+    ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, interlace)
+    if idat_raw is not None:
+        raw_scanlines = idat_raw
+    elif valid_idat:
+        expected = kodi._png_expected_raw_bytes(width, height, bit_depth, color_type, interlace)
+        raw_scanlines = b"\x00" * expected
+    else:
+        raw_scanlines = b"\x00\x00\x00\x00"
+    idat = zlib.compress(raw_scanlines, level=1)
     parts = [b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", ihdr)]
+    if color_type == 3 and not any(c[4:8] == b"PLTE" for c in extra_chunks):
+        parts.append(_png_chunk(b"PLTE", b"\x00\x00\x00\xff\xff\xff"))
     parts.extend(extra_chunks)
     parts.append(_png_chunk(b"IDAT", idat))
+    parts.extend(post_idat_chunks)
     parts.append(_png_chunk(b"IEND", b""))
+    if trailing:
+        parts.append(trailing)
     return b"".join(parts)
 
 
-def _make_jpeg(width, height, sof_marker=0xC0, precision=8, app1_payload=None):
+def _make_jpeg(
+    width,
+    height,
+    sof_marker=0xC0,
+    precision=8,
+    components=3,
+    app1_payload=None,
+    extra_segments=(),
+    scans=1,
+    scan_data=b"\x00",
+    trailing=b"",
+):
     parts = [b"\xff\xd8"]
     if app1_payload is not None:
         parts.append(b"\xff\xe1" + struct.pack(">H", len(app1_payload) + 2) + app1_payload)
-    # 3-component SOF segment (length = 8 + 3*3 = 17)
-    sof_body = struct.pack(">BHHB", precision, height, width, 3) + (
-        b"\x01\x11\x00\x02\x11\x01\x03\x11\x01"
-    )
+    for seg in extra_segments:
+        parts.append(seg)
+    comp_bytes = b"".join(bytes((i + 1, 0x11, 0)) for i in range(components))
+    sof_body = struct.pack(">BHHB", precision, height, width, components) + comp_bytes
     parts.append(bytes([0xFF, sof_marker]) + struct.pack(">H", len(sof_body) + 2) + sof_body)
-    # Minimal SOS + EOI
-    sos_body = b"\x03\x01\x00\x02\x11\x03\x11\x00\x3f\x00"
-    parts.append(b"\xff\xda" + struct.pack(">H", len(sos_body) + 2) + sos_body)
-    parts.append(b"\x00\xff\xd9")
+    sos_comps = b"".join(bytes((i + 1, 0x00)) for i in range(components))
+    sos_body = bytes([components]) + sos_comps + b"\x00\x3f\x00"
+    sos_hdr = b"\xff\xda" + struct.pack(">H", len(sos_body) + 2) + sos_body
+    for _ in range(scans):
+        parts.append(sos_hdr)
+        parts.append(scan_data)
+    parts.append(b"\xff\xd9")
+    if trailing:
+        parts.append(trailing)
     return b"".join(parts)
 
 
-def _make_gif(ls_w, ls_h, frame_w=None, frame_h=None, left=0, top=0):
+def _make_gif(
+    ls_w,
+    ls_h,
+    frame_w=None,
+    frame_h=None,
+    left=0,
+    top=0,
+    extensions=(),
+    frames=1,
+    lzw_min=2,
+    trailing=b"",
+):
     fw = ls_w if frame_w is None else frame_w
     fh = ls_h if frame_h is None else frame_h
-    return (
-        b"GIF89a"
-        + struct.pack("<HHBBB", ls_w, ls_h, 0x00, 0, 0)
-        + b"\x2c"
+    parts = [b"GIF89a", struct.pack("<HHBBB", ls_w, ls_h, 0x00, 0, 0)]
+    parts.extend(extensions)
+    frame = (
+        b"\x2c"
         + struct.pack("<HHHHB", left, top, fw, fh, 0x00)
-        + b"\x02\x02\x4c\x01\x00\x3b"
+        + bytes([lzw_min])
+        + b"\x02\x4c\x01\x00"
     )
+    for _ in range(frames):
+        parts.append(frame)
+    parts.append(b"\x3b")
+    if trailing:
+        parts.append(trailing)
+    return b"".join(parts)
 
 
-def _make_webp_vp8(width, height):
+def _make_webp_vp8(width, height, trailing=b""):
     vp8 = b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", width, height)
     body = b"WEBP" + b"VP8 " + struct.pack("<I", len(vp8)) + vp8
-    return b"RIFF" + struct.pack("<I", len(body)) + body
+    return b"RIFF" + struct.pack("<I", len(body)) + body + trailing
 
 
-def _make_webp_vp8l(width, height):
+def _make_webp_vp8l(width, height, trailing=b""):
     bits = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14)
     vp8l = b"\x2f" + struct.pack("<I", bits)
     pad = b"\x00" if (len(vp8l) & 1) else b""
     body = b"WEBP" + b"VP8L" + struct.pack("<I", len(vp8l)) + vp8l + pad
-    return b"RIFF" + struct.pack("<I", len(body)) + body
+    return b"RIFF" + struct.pack("<I", len(body)) + body + trailing
 
 
-def _make_webp_vp8x(canvas_w, canvas_h, inner_chunk_fourcc, inner_payload):
+def _make_webp_vp8x(
+    canvas_w,
+    canvas_h,
+    inner_chunk_fourcc=None,
+    inner_payload=None,
+    *,
+    flags=0x00,
+    extra_chunks=(),
+    trailing=b"",
+):
     cw = canvas_w - 1
     ch = canvas_h - 1
     vp8x = bytes([
-        0x00, 0x00, 0x00, 0x00,
+        flags, 0x00, 0x00, 0x00,
         cw & 0xFF, (cw >> 8) & 0xFF, (cw >> 16) & 0xFF,
         ch & 0xFF, (ch >> 8) & 0xFF, (ch >> 16) & 0xFF,
     ])
-    pad = b"\x00" if (len(inner_payload) & 1) else b""
-    body = (
-        b"WEBP"
-        + b"VP8X" + struct.pack("<I", len(vp8x)) + vp8x
-        + inner_chunk_fourcc + struct.pack("<I", len(inner_payload)) + inner_payload + pad
-    )
-    return b"RIFF" + struct.pack("<I", len(body)) + body
+    parts = [b"WEBP", b"VP8X" + struct.pack("<I", len(vp8x)) + vp8x]
+    all_chunks = list(extra_chunks)
+    if inner_chunk_fourcc is not None and inner_payload is not None:
+        all_chunks.append((inner_chunk_fourcc, inner_payload))
+    for fourcc, payload in all_chunks:
+        pad = b"\x00" if (len(payload) & 1) else b""
+        parts.append(fourcc + struct.pack("<I", len(payload)) + payload + pad)
+    body = b"".join(parts)
+    return b"RIFF" + struct.pack("<I", len(body)) + body + trailing
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -307,7 +375,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if self.path.startswith("/poster/bomb_png"):
-            body = _make_png(5000, 5000)
+            body = _make_png(5000, 5000, valid_idat=False)
             self.send_response(200)
             self.send_header("Content-Type", "image/png")
             self.send_header("Content-Length", str(len(body)))
@@ -819,23 +887,23 @@ class KodiNetworkSafety(unittest.TestCase):
             (".png", 2048, 2048),
         )
         with self.assertRaises(kodi.EndpointRefused) as cm:
-            kodi._validate_poster_image(_make_png(2049, 1))
+            kodi._validate_poster_image(_make_png(2049, 1, valid_idat=False))
         self.assertIn("poster dimensions too large", str(cm.exception))
 
         # 2. 16-bit PNG doubles decoded bytes/pixel: 2048x2048 -> 32 MiB > 16 MiB.
         with self.assertRaises(kodi.EndpointRefused) as cm:
-            kodi._validate_poster_image(_make_png(2048, 2048, bit_depth=16, color_type=6))
+            kodi._validate_poster_image(_make_png(2048, 2048, bit_depth=16, color_type=6, valid_idat=False))
         self.assertIn("poster dimensions too large", str(cm.exception))
         self.assertEqual(
             kodi._validate_poster_image(_make_png(1024, 2048, bit_depth=16, color_type=6)),
             (".png", 1024, 2048),
         )
 
-        # 3. APNG fcTL frame larger than small IHDR must not bypass bounds.
+        # 3. APNG chunks (fcTL/acTL/fdAT) are rejected outright (static-only).
         big_fctl = _png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", 0, 3000, 3000, 0, 0, 1, 30, 0, 0))
         with self.assertRaises(kodi.EndpointRefused) as cm:
             kodi._validate_poster_image(_make_png(16, 16, extra_chunks=(big_fctl,)))
-        self.assertIn("poster dimensions too large", str(cm.exception))
+        self.assertIn("unsupported poster format", str(cm.exception))
 
         # 4. JPEG with small EXIF thumbnail inside APP1 cannot mask oversized main SOF.
         thumb = _make_jpeg(16, 16)
@@ -843,7 +911,7 @@ class KodiNetworkSafety(unittest.TestCase):
         with self.assertRaises(kodi.EndpointRefused) as cm:
             kodi._validate_poster_image(big_with_thumb)
         self.assertIn("poster dimensions too large", str(cm.exception))
-        # And valid JPEG with APP1 thumbnail passes with main image dims.
+        # And valid JPEG with APP1 thumbnail passes with APP1 stripped.
         ok_with_thumb = _make_jpeg(180, 270, app1_payload=b"Exif\x00\x00" + thumb)
         self.assertEqual(kodi._validate_poster_image(ok_with_thumb), (".jpg", 180, 270))
 
@@ -866,7 +934,7 @@ class KodiNetworkSafety(unittest.TestCase):
         vp8x_big_anmf = _make_webp_vp8x(16, 16, b"ANMF", anmf_payload)
         with self.assertRaises(kodi.EndpointRefused) as cm:
             kodi._validate_poster_image(vp8x_big_anmf)
-        self.assertIn("poster dimensions too large", str(cm.exception))
+        self.assertIn("unsupported poster format", str(cm.exception))
 
         # 6. Truncated/corrupt headers with valid magic bytes are refused.
         for malformed in (
@@ -888,7 +956,7 @@ class KodiNetworkSafety(unittest.TestCase):
 
         # Pre-existing oversized PNG in cache must never be handed to Qt.
         with open(poisoned, "wb") as fh:
-            fh.write(_make_png(5000, 5000))
+            fh.write(_make_png(5000, 5000, valid_idat=False))
         os.chmod(poisoned, 0o600)
         self.assertEqual(
             kodi.cached_poster(ctl, url, cache_dir=self.cache_dir), (key, "")
@@ -901,11 +969,12 @@ class KodiNetworkSafety(unittest.TestCase):
             kodi.cached_poster(ctl, url, cache_dir=self.cache_dir), (key, "")
         )
 
-        # artwork worker also ignores oversized responses without caching anything.
+        # Pre-existing oversized PNG was evicted, and artwork worker ignores oversized responses.
         orig_env = os.environ.get("OMARCHY_KODI_CACHE_DIR")
         os.environ["OMARCHY_KODI_CACHE_DIR"] = self.cache_dir
         try:
-            os.unlink(poisoned)
+            if os.path.exists(poisoned):
+                os.unlink(poisoned)
             Handler.mode = "playing"
             Handler.rpc_item = {
                 "title": "Example Film",
@@ -1108,10 +1177,16 @@ class KodiNetworkSafety(unittest.TestCase):
         with open(os.path.join(HERE, "Panel.qml")) as fh:
             qml = fh.read()
         self.assertIn("function safePosterUrl(", qml)
-        self.assertIn('u.indexOf("file:///") === 0', qml)
+        self.assertIn(r"/^file:\/\/\/[^\x00-\x1f?#]+\/[0-9a-f]{32}\.(jpg|png|webp|gif)$/", qml)
+        self.assertIn('lower.indexOf("..")', qml)
+        self.assertIn('lower.indexOf("%2e")', qml)
+        self.assertIn('lower.indexOf("%2f")', qml)
+        self.assertIn('lower.indexOf("%5c")', qml)
         self.assertIn("root.safePosterUrl(modelData.poster_url)", qml)
         self.assertIn("sourceSize.width:", qml)
         self.assertIn("sourceSize.height:", qml)
+        self.assertIn("text: modelData.title || \"\"", qml)
+        self.assertIn("elide: Text.ElideRight", qml)
         self.assertNotIn("source: modelData.poster_url", qml)
 
     def test_kodi_service_qml_decouples_artwork_and_queues_post_control_refresh(self):
@@ -1124,7 +1199,555 @@ class KodiNetworkSafety(unittest.TestCase):
         self.assertIn("PollState.pollStreamFinished(", qml)
         self.assertIn("PollState.artworkExited(", qml)
         self.assertIn("PollState.artworkStreamFinished(", qml)
+        self.assertIn("id: pollWatchdog", qml)
+        self.assertIn("id: artworkWatchdog", qml)
+        self.assertIn("id: actionWatchdog", qml)
+        self.assertIn("id: actionExitRecovery", qml)
+        self.assertIn("PollState.pollTimedOut(", qml)
+        self.assertIn("PollState.artworkTimedOut(", qml)
+        self.assertIn("PollState.controlTimedOut(", qml)
+        self.assertIn(".replace(/[<>]/g, \"\")", qml)
         self.assertNotIn("if (!poll.running) poll.running = true", qml.split("function refresh")[1].split("function control")[0])
+
+    def test_png_sanitization_strips_metadata_and_rejects_bombs_apng_and_corruption(self):
+        # 1. Ancillary metadata chunks (tEXt, zTXt, iTXt, iCCP, eXIf, pHYs) are stripped completely.
+        meta_chunks = (
+            _png_chunk(b"tEXt", b"Comment\x00secret-meta"),
+            _png_chunk(b"zTXt", b"Author\x00\x00" + zlib.compress(b"A" * 8192)),
+            _png_chunk(b"iTXt", b"XML\x00\x00\x00\x00\x00<script/>"),
+            _png_chunk(b"iCCP", b"ICC\x00\x00" + zlib.compress(b"B" * 8192)),
+            _png_chunk(b"eXIf", b"Exif\x00\x00GPS"),
+            _png_chunk(b"pHYs", struct.pack(">IIB", 2835, 2835, 1)),
+        )
+        dirty = _make_png(4, 4, extra_chunks=meta_chunks)
+        res = kodi._sanitize_poster_image(dirty)
+        self.assertIsNotNone(res)
+        ext, clean = res
+        self.assertEqual(ext, ".png")
+        for tag in (b"tEXt", b"zTXt", b"iTXt", b"iCCP", b"eXIf", b"pHYs"):
+            self.assertNotIn(tag, clean)
+        self.assertEqual(kodi._sanitize_poster_image(clean), (".png", clean))
+
+        # 2. Valid Adam7 interlaced PNGs (various odd/small sizes) pass.
+        for w, h in ((1, 1), (7, 5), (13, 9), (16, 16)):
+            interlaced = _make_png(w, h, interlace=1)
+            out = kodi._sanitize_poster_image(interlaced)
+            self.assertIsNotNone(out, (w, h))
+            self.assertEqual(out[1], interlaced)
+
+        # 3. Valid indexed PNG keeps PLTE + tRNS and strips tEXt.
+        plte = _png_chunk(b"PLTE", b"\x00\x00\x00\x11\x22\x33\x44\x55\x66")
+        trns = _png_chunk(b"tRNS", b"\x00\xff")
+        idx_png = _make_png(
+            4, 4, bit_depth=2, color_type=3,
+            extra_chunks=(plte, trns, _png_chunk(b"tEXt", b"k\x00v")),
+        )
+        out = kodi._sanitize_poster_image(idx_png)
+        self.assertIsNotNone(out)
+        self.assertIn(b"PLTE", out[1])
+        self.assertIn(b"tRNS", out[1])
+        self.assertNotIn(b"tEXt", out[1])
+
+        # 4. Invalid PLTE / tRNS placement or sizing is rejected.
+        self.assertIsNone(kodi._sanitize_poster_image(
+            _make_png(4, 4, color_type=0, extra_chunks=(plte,))
+        ))
+        self.assertIsNone(kodi._sanitize_poster_image(
+            _make_png(4, 4, color_type=6, extra_chunks=(trns,))
+        ))
+        self.assertIsNone(kodi._sanitize_poster_image(
+            _make_png(4, 4, bit_depth=2, color_type=3, extra_chunks=(trns, plte))
+        ))
+
+        # 5. IDAT decompression bomb (16x16 header, IDAT expands to 256 KiB) is rejected.
+        idat_bomb = _make_png(16, 16, idat_raw=b"\x00" * (256 * 1024))
+        self.assertIsNone(kodi._sanitize_poster_image(idat_bomb))
+
+        # 6. Truncated IDAT (too few scanline bytes) is rejected.
+        short_idat = _make_png(16, 16, idat_raw=b"\x00" * 10)
+        self.assertIsNone(kodi._sanitize_poster_image(short_idat))
+
+        # 7. Non-contiguous IDAT (chunk between two IDATs) is rejected.
+        raw_1x1 = zlib.compress(b"\x00\x00\x00\x00")
+        non_contig = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + _png_chunk(b"IDAT", raw_1x1[:5])
+            + _png_chunk(b"tEXt", b"a\x00b")
+            + _png_chunk(b"IDAT", raw_1x1[5:])
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertIsNone(kodi._sanitize_poster_image(non_contig))
+
+        # 8. Corrupted CRC32 on kept chunk is rejected.
+        bad_crc = bytearray(TINY_PNG)
+        bad_crc[-1] ^= 0xFF
+        self.assertIsNone(kodi._sanitize_poster_image(bytes(bad_crc)))
+
+        # 9. APNG chunks (acTL, fcTL, fdAT) and trailing bytes after IEND are rejected.
+        for apng_chunk in (
+            _png_chunk(b"acTL", struct.pack(">II", 2, 0)),
+            _png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", 0, 4, 4, 0, 0, 1, 30, 0, 0)),
+            _png_chunk(b"fdAT", struct.pack(">I", 1) + b"\x00"),
+        ):
+            self.assertIsNone(kodi._sanitize_poster_image(_make_png(4, 4, extra_chunks=(apng_chunk,))))
+        self.assertIsNone(kodi._sanitize_poster_image(_make_png(4, 4, trailing=b"PK\x03\x04")))
+
+    def test_jpeg_sanitization_strips_metadata_and_enforces_scan_and_marker_rules(self):
+        # 1. APP0..APP15 and COM segments are stripped completely.
+        app0 = b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+        app1 = b"\xff\xe1" + struct.pack(">H", 14) + b"Exif\x00\x00SECRET"
+        app13 = b"\xff\xed" + struct.pack(">H", 10) + b"IPTC1234"
+        com = b"\xff\xfe" + struct.pack(">H", 12) + b"comment123"
+        dirty = _make_jpeg(64, 64, extra_segments=(app0, app1, app13, com))
+        out = kodi._sanitize_poster_image(dirty)
+        self.assertIsNotNone(out)
+        ext, clean = out
+        self.assertEqual(ext, ".jpg")
+        for needle in (b"JFIF", b"Exif", b"SECRET", b"IPTC", b"comment123"):
+            self.assertNotIn(needle, clean)
+        self.assertEqual(kodi._sanitize_poster_image(clean), (".jpg", clean))
+
+        # 2. Progressive JPEG (0xC2) with stuffed 0xFF 0x00 and RST0 (0xFF 0xD0) passes up to 16 scans.
+        prog_ok = _make_jpeg(
+            64, 64, sof_marker=0xC2, scans=16, scan_data=b"\x12\xff\x00\x34\xff\xd0\x56"
+        )
+        self.assertIsNotNone(kodi._sanitize_poster_image(prog_ok))
+        # > 16 scans rejected.
+        prog_too_many = _make_jpeg(64, 64, sof_marker=0xC2, scans=17)
+        self.assertIsNone(kodi._sanitize_poster_image(prog_too_many))
+
+        # 3. DNL (0xDC), SOF after SOS, lossless/arithmetic SOF, 12-bit precision, trailing bytes rejected.
+        dnl = b"\xff\xdc\x00\x04\x00\x40"
+        self.assertIsNone(kodi._sanitize_poster_image(_make_jpeg(64, 64, extra_segments=(dnl,))))
+        self.assertIsNone(kodi._sanitize_poster_image(_make_jpeg(64, 64, sof_marker=0xC3)))
+        self.assertIsNone(kodi._sanitize_poster_image(_make_jpeg(64, 64, sof_marker=0xC9)))
+        self.assertIsNone(kodi._sanitize_poster_image(_make_jpeg(64, 64, precision=12)))
+        self.assertIsNone(kodi._sanitize_poster_image(_make_jpeg(64, 64, trailing=b"\x00")))
+
+        # SOF after SOS rejected.
+        base = _make_jpeg(64, 64)[:-2]
+        sof_dup = b"\xff\xc0\x00\x11\x08\x00\x40\x00\x40\x03\x01\x11\x00\x02\x11\x00\x03\x11\x00"
+        self.assertIsNone(kodi._sanitize_poster_image(base + sof_dup + b"\xff\xd9"))
+
+    def test_webp_sanitization_strips_metadata_and_rejects_animated_and_mismatch(self):
+        vp8_64 = b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", 64, 64)
+        vp8l_64 = b"\x2f" + struct.pack("<I", (64 - 1) | ((64 - 1) << 14))
+
+        # 1. VP8X + ICCP + EXIF + XMP + VP8 -> rebuilt as clean simple VP8 container.
+        dirty_vp8 = _make_webp_vp8x(
+            64, 64, b"VP8 ", vp8_64,
+            flags=0x2C,  # ICCP + EXIF + XMP
+            extra_chunks=((b"ICCP", b"icc-prof"), (b"EXIF", b"exif-data"), (b"XMP ", b"<xmp/>")),
+        )
+        out = kodi._sanitize_poster_image(dirty_vp8)
+        self.assertIsNotNone(out)
+        self.assertEqual(out[0], ".webp")
+        self.assertEqual(out[1], _make_webp_vp8(64, 64))
+        for tag in (b"VP8X", b"ICCP", b"EXIF", b"XMP "):
+            self.assertNotIn(tag, out[1])
+
+        # 2. VP8X + EXIF + VP8L -> rebuilt as clean simple VP8L container.
+        dirty_vp8l = _make_webp_vp8x(
+            64, 64, b"VP8L", vp8l_64,
+            flags=0x08,
+            extra_chunks=((b"EXIF", b"exif-data"),),
+        )
+        out_l = kodi._sanitize_poster_image(dirty_vp8l)
+        self.assertIsNotNone(out_l)
+        self.assertEqual(out_l[1], _make_webp_vp8l(64, 64))
+
+        # 3. VP8X (alpha + EXIF) + ALPH + VP8 -> rebuilt as VP8X(0x10 alpha-only) + ALPH + VP8.
+        dirty_alpha = _make_webp_vp8x(
+            64, 64, b"VP8 ", vp8_64,
+            flags=0x18,  # Alpha + EXIF
+            extra_chunks=((b"ALPH", b"\x00\x01\x02\x03"), (b"EXIF", b"secret")),
+        )
+        out_a = kodi._sanitize_poster_image(dirty_alpha)
+        self.assertIsNotNone(out_a)
+        self.assertIn(b"VP8X", out_a[1])
+        self.assertIn(b"ALPH", out_a[1])
+        self.assertNotIn(b"EXIF", out_a[1])
+        self.assertEqual(out_a[1][20], 0x10)
+        self.assertEqual(kodi._sanitize_poster_image(out_a[1]), out_a)
+
+        # 4. Animated WebP (VP8X anim bit 0x02 or ANIM chunk), reserved bits, dim mismatch, trailing bytes rejected.
+        self.assertIsNone(kodi._sanitize_poster_image(
+            _make_webp_vp8x(64, 64, b"VP8 ", vp8_64, flags=0x02)
+        ))
+        self.assertIsNone(kodi._sanitize_poster_image(
+            _make_webp_vp8x(64, 64, b"VP8 ", vp8_64, extra_chunks=((b"ANIM", b"\x00" * 6),))
+        ))
+        self.assertIsNone(kodi._sanitize_poster_image(
+            _make_webp_vp8x(64, 64, b"VP8 ", vp8_64, flags=0x80)
+        ))
+        self.assertIsNone(kodi._sanitize_poster_image(
+            _make_webp_vp8x(32, 32, b"VP8 ", vp8_64)  # bitstream 64x64 != canvas 32x32
+        ))
+        self.assertIsNone(kodi._sanitize_poster_image(_make_webp_vp8(64, 64, trailing=b"\x00")))
+
+    def test_gif_sanitization_strips_extensions_and_rejects_animated_and_bad_lzw(self):
+        gce = b"\x21\xf9\x04\x01\x00\x00\x00\x00"
+        comment = b"\x21\xfe\x06secret\x00"
+        netscape = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+        dirty = _make_gif(32, 32, extensions=(comment, netscape, gce))
+        out = kodi._sanitize_poster_image(dirty)
+        self.assertIsNotNone(out)
+        ext, clean = out
+        self.assertEqual(ext, ".gif")
+        self.assertNotIn(b"secret", clean)
+        self.assertNotIn(b"NETSCAPE", clean)
+        self.assertIn(gce, clean)
+        self.assertEqual(kodi._sanitize_poster_image(clean), (".gif", clean))
+
+        # Multi-frame animated GIF rejected.
+        self.assertIsNone(kodi._sanitize_poster_image(_make_gif(32, 32, frames=2)))
+        # Malformed GCE (size != 4) rejected.
+        bad_gce = b"\x21\xf9\x03\x01\x00\x00\x00"
+        self.assertIsNone(kodi._sanitize_poster_image(_make_gif(32, 32, extensions=(bad_gce,))))
+        # Invalid LZW min code size (<2 or >8) rejected.
+        self.assertIsNone(kodi._sanitize_poster_image(_make_gif(32, 32, lzw_min=1)))
+        self.assertIsNone(kodi._sanitize_poster_image(_make_gif(32, 32, lzw_min=9)))
+        # Trailing bytes after 0x3B rejected.
+        self.assertIsNone(kodi._sanitize_poster_image(_make_gif(32, 32, trailing=b"junk")))
+
+    def test_bounded_dns_and_bounded_tls_handshake(self):
+        # 1. Hanging DNS lookup is bounded by deadline.
+        orig = socket.getaddrinfo
+        unblock = threading.Event()
+        try:
+            def _slow_dns(host, port, *a, **kw):
+                unblock.wait(5.0)
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+            socket.getaddrinfo = _slow_dns
+            start = time.monotonic()
+            with self.assertRaises(kodi.Unreachable) as cm:
+                kodi.rpc(
+                    {"url": "http://slow-dns.local:%d" % PORT, "user": "u", "password": "p"},
+                    "Player.GetActivePlayers",
+                    timeout=0.35,
+                )
+            elapsed = time.monotonic() - start
+            self.assertEqual(str(cm.exception), "timed out")
+            self.assertLess(elapsed, 1.2, "DNS hang escaped deadline: %.2fs" % elapsed)
+        finally:
+            unblock.set()
+            socket.getaddrinfo = orig
+
+        # 2. Hanging TLS handshake is bounded by _DeadlineHTTPSConnection.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(5)
+        tls_port = srv.getsockname()[1]
+        stop_ev = threading.Event()
+
+        def _stall_tls():
+            srv.settimeout(0.2)
+            while not stop_ev.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                # Accept TCP and read ClientHello, then stall without sending ServerHello.
+                try:
+                    conn.settimeout(0.5)
+                    conn.recv(4096)
+                    stop_ev.wait(5.0)
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        t = threading.Thread(target=_stall_tls, daemon=True)
+        t.start()
+        try:
+            start = time.monotonic()
+            with self.assertRaises(kodi.Unreachable) as cm:
+                kodi.rpc(
+                    {"url": "https://127.0.0.1:%d" % tls_port, "user": "u", "password": "p"},
+                    "Player.GetActivePlayers",
+                    timeout=0.35,
+                )
+            elapsed = time.monotonic() - start
+            self.assertEqual(str(cm.exception), "timed out")
+            self.assertLess(elapsed, 1.2, "TLS handshake escaped deadline: %.2fs" % elapsed)
+        finally:
+            stop_ev.set()
+            srv.close()
+
+    def test_link_local_cgnat_and_url_config_hardening(self):
+        # 1. Link-local and CGNAT are refused for BOTH RPC and posters (literal & DNS).
+        for bad in (
+            "http://169.254.169.254:8080",
+            "http://[fe80::1]:8080",
+            "http://100.64.0.1:8080",
+            "http://100.100.100.100:8080",
+            "http://u:p@127.0.0.1:%d" % PORT,
+            "http://127.0.0.1:%d?foo=1" % PORT,
+            "http://127.0.0.1:%d#frag" % PORT,
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:%d\r\nX-Hdr: 1" % PORT,
+        ):
+            with self.assertRaises(kodi.EndpointRefused, msg=bad):
+                kodi.rpc(
+                    {"url": bad, "user": "u", "password": "p"},
+                    "Player.GetActivePlayers",
+                    timeout=2,
+                )
+
+        lan_ctl = {"url": "http://10.20.30.10:8080", "user": "u", "password": "p"}
+        for target in (
+            "http://169.254.169.254/poster.png",
+            "http://[fe80::1]/poster.png",
+            "http://100.64.0.1:8096/poster.png",
+        ):
+            with self.assertRaises(kodi.EndpointRefused, msg=target):
+                kodi.fetch_poster(lan_ctl, target, stream_url=target, cache_dir=self.cache_dir)
+
+        orig = socket.getaddrinfo
+        try:
+            for ip in ("169.254.169.254", "fe80::1", "100.64.0.10"):
+                af = socket.AF_INET6 if ":" in ip else socket.AF_INET
+                sa = (ip, PORT, 0, 0) if af == socket.AF_INET6 else (ip, PORT)
+                socket.getaddrinfo = lambda h, p, *a, _af=af, _sa=sa, **kw: [
+                    (_af, socket.SOCK_STREAM, 6, "", _sa)
+                ]
+                with self.assertRaises(kodi.EndpointRefused, msg=ip):
+                    kodi.rpc(
+                        {"url": "http://kodi.local:%d" % PORT, "user": "u", "password": "p"},
+                        "Player.GetActivePlayers",
+                        timeout=2,
+                    )
+        finally:
+            socket.getaddrinfo = orig
+
+        # 2. load_config rejects malformed URLs, control chars in creds, oversized files, and FIFOs.
+        for bad_obj in (
+            {"url": "http://u:p@127.0.0.1:8080"},
+            {"url": "http://127.0.0.1:8080?x=1"},
+            {"url": "http://127.0.0.1:8080#frag"},
+            {"url": "http://127.0.0.1:99999"},
+            {"url": BASE, "user": "u\r\nX: 1"},
+            {"url": BASE, "password": "p\n"},
+        ):
+            p = os.path.join(self.tmp.name, "bad_cfg.json")
+            with open(p, "w") as fh:
+                json.dump(bad_obj, fh)
+            with self.assertRaises(kodi.ConfigError, msg=str(bad_obj)):
+                kodi.load_config(p)
+
+        big_cfg = os.path.join(self.tmp.name, "big_cfg.json")
+        with open(big_cfg, "wb") as fh:
+            fh.write(b" " * (kodi.MAX_CONFIG_BYTES + 10))
+        with self.assertRaises(kodi.ConfigError):
+            kodi.load_config(big_cfg)
+
+        fifo_cfg = os.path.join(self.tmp.name, "fifo_cfg.json")
+        os.mkfifo(fifo_cfg)
+        with self.assertRaises(kodi.ConfigError):
+            kodi.load_config(fifo_cfg)
+
+    def test_rpc_envelope_active_players_and_control_validation(self):
+        ctl = {"url": BASE, "user": "u", "password": "p"}
+        orig_rpc = kodi.rpc
+
+        # 1. rpc() envelope checks via custom HTTP server.
+        responses = []
+
+        class EnvHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    self.rfile.read(n)
+                body = responses.pop(0)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        env_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EnvHandler)
+        env_port = env_srv.server_address[1]
+        threading.Thread(target=env_srv.serve_forever, daemon=True).start()
+        env_ctl = {"url": "http://127.0.0.1:%d" % env_port, "user": "u", "password": "p"}
+        try:
+            for bad_body, expected in (
+                (b"[]", "bad response"),
+                (b'{"jsonrpc":"2.0","id":1}', "bad response"),
+                (b'{"jsonrpc":"2.0","id":1,"error":"NonDict\\nError"}', "nondict error"),
+                (b'{"jsonrpc":"2.0","id":1,"error":42}', "rpc error"),
+                (
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"message": "X" * 300}}).encode(),
+                    "x" * kodi.MAX_ERROR_LEN,
+                ),
+            ):
+                responses.append(bad_body)
+                with self.assertRaises(kodi.Unreachable) as cm:
+                    kodi.rpc(env_ctl, "Player.GetActivePlayers", timeout=2)
+                self.assertEqual(str(cm.exception), expected)
+        finally:
+            env_srv.shutdown()
+            env_srv.server_close()
+
+        # 2. active_players() filters bad entries and caps at MAX_PLAYERS.
+        try:
+            kodi.rpc = lambda *a, **kw: {"result": "not-a-list"}
+            with self.assertRaises(kodi.Unreachable):
+                kodi.active_players(ctl)
+
+            kodi.rpc = lambda *a, **kw: {
+                "result": [
+                    "bad",
+                    {"playerid": True},
+                    {"playerid": "1"},
+                    {"playerid": 1, "type": "video"},
+                    {"playerid": 2, "type": "audio"},
+                    {"playerid": 3, "type": "video"},
+                    {"playerid": 4, "type": "video"},
+                    {"playerid": 5, "type": "video"},
+                ]
+            }
+            players = kodi.active_players(ctl)
+            self.assertEqual([p["playerid"] for p in players], [1, 2, 3, 4])
+
+            # 3. control() verifies return shape and never echoes unknown actions.
+            with self.assertRaises(ValueError) as cm:
+                kodi.control(ctl, "evil\n<script>action")
+            self.assertEqual(str(cm.exception), "unknown action")
+            self.assertNotIn("evil", str(cm.exception))
+
+            kodi.rpc = lambda *a, **kw: {"result": "NOT_OK"}
+            with self.assertRaises(RuntimeError) as cm:
+                kodi.control(ctl, "volup")
+            self.assertEqual(str(cm.exception), "command rejected")
+
+            kodi.rpc = lambda *a, **kw: {"result": "OK"}
+            self.assertEqual(kodi.control(ctl, "volup")["result"], "OK")
+
+            def _mock_rpc(_ctl, method, params=None, **kw):
+                if method == "Player.GetActivePlayers":
+                    return {"result": [{"playerid": 1, "type": "video"}]}
+                if method == "Player.PlayPause":
+                    return {"result": {"speed": 0}}
+                if method == "Player.Seek":
+                    return {"result": {"percentage": 12.5}}
+                return {"result": "OK"}
+
+            kodi.rpc = _mock_rpc
+            self.assertEqual(kodi.control(ctl, "playpause")["result"], {"speed": 0})
+            self.assertEqual(kodi.control(ctl, "stop")["result"], "OK")
+            self.assertEqual(kodi.control(ctl, "next")["result"], "OK")
+            self.assertEqual(kodi.control(ctl, "previous")["result"], "OK")
+            self.assertEqual(kodi.control(ctl, "back30")["result"], {"percentage": 12.5})
+            self.assertEqual(kodi.control(ctl, "fwd30")["result"], {"percentage": 12.5})
+
+            def _bad_playpause(_ctl, method, params=None, **kw):
+                if method == "Player.GetActivePlayers":
+                    return {"result": [{"playerid": 1, "type": "video"}]}
+                return {"result": {}}  # missing "speed"
+
+            kodi.rpc = _bad_playpause
+            with self.assertRaises(RuntimeError) as cm:
+                kodi.control(ctl, "playpause")
+            self.assertEqual(str(cm.exception), "command rejected")
+        finally:
+            kodi.rpc = orig_rpc
+
+    def test_poll_data_bounds_and_parser_hardening(self):
+        # _source handles invalid ports safely and strips credentials + caps length.
+        self.assertEqual(poll._source("http://host:99999/stream.mkv"), "")
+        self.assertEqual(poll._source("http://user:pass@media.example.lan:8096/v?ApiKey=secret"), "media.example.lan:8096")
+        self.assertLessEqual(len(poll._source("http://%s.example.lan:8096/v" % ("a" * 200))), kodi.MAX_SOURCE_LEN)
+
+        # _secs clamps negative and extreme durations.
+        self.assertEqual(poll._secs({"hours": -5, "minutes": 0, "seconds": 0}), 0)
+        self.assertEqual(poll._secs({"hours": 999999, "minutes": 0, "seconds": 0}), kodi.MAX_DURATION_SECS)
+        self.assertEqual(poll._secs({"hours": "bad", "minutes": True, "seconds": 12}), 12)
+
+        # _subtitle caps artist list, clamps season/episode, strips newlines, caps length.
+        sub_tv = poll._subtitle({"showtitle": "Show\nName", "season": 99999, "episode": 123456})
+        self.assertEqual(sub_tv, "Show Name · S9999E9999")
+        sub_music = poll._subtitle({
+            "artist": ["A%d" % i for i in range(20)],
+            "album": "Album\r\nName",
+        })
+        self.assertNotIn("A8", sub_music)
+        self.assertIn("A7", sub_music)
+        self.assertNotIn("\n", sub_music)
+        self.assertLessEqual(len(poll._subtitle({"showtitle": "X" * 500})), kodi.MAX_SUBTITLE_LEN)
+
+        # poster_url_from_item handles non-dict art, length cap, and only unquotes image:// URLs.
+        self.assertEqual(poll._poster_url({"art": "not-a-dict"}), "")
+        plain_url = "http://127.0.0.1:8080/poster?name=foo%20bar%26baz=1"
+        self.assertEqual(kodi.poster_url_from_item({"art": {"poster": plain_url}}), plain_url)
+        too_long = "http://127.0.0.1:8080/" + ("a" * (kodi.MAX_POSTER_URL_LEN + 10))
+        self.assertEqual(kodi.poster_url_from_item({"art": {"poster": too_long}}), "")
+
+    def test_cache_evicts_legacy_unstripped_enforces_byte_quota_and_cleans_siblings(self):
+        ctl = {"url": BASE, "user": "u", "password": "p"}
+        url = "%s/poster/ok_jpg" % BASE
+        key = kodi.poster_key(url)
+        os.makedirs(self.cache_dir, mode=0o700, exist_ok=True)
+
+        # 1. Legacy unstripped PNG (has tEXt metadata) is refused AND evicted from disk.
+        legacy_png = os.path.join(self.cache_dir, key + ".png")
+        with open(legacy_png, "wb") as fh:
+            fh.write(_make_png(4, 4, extra_chunks=(_png_chunk(b"tEXt", b"k\x00legacy"),)))
+        os.chmod(legacy_png, 0o600)
+        self.assertEqual(kodi.cached_poster(ctl, url, cache_dir=self.cache_dir), (key, ""))
+        self.assertFalse(os.path.exists(legacy_png))
+
+        # 2. Sibling key + other_ext is removed after fetch_poster replaces with a different format.
+        sibling_png = os.path.join(self.cache_dir, key + ".png")
+        with open(sibling_png, "wb") as fh:
+            fh.write(TINY_PNG)
+        os.chmod(sibling_png, 0o600)
+        # Make sibling expired so fetch_poster re-fetches .jpg from /poster/ok_jpg and removes sibling .png.
+        old = time.time() - (kodi.POSTER_CACHE_TTL + 60)
+        os.utime(sibling_png, (old, old))
+        uri = kodi.fetch_poster(ctl, url, cache_dir=self.cache_dir)
+        self.assertTrue(uri.endswith(key + ".jpg"), uri)
+        self.assertFalse(os.path.exists(sibling_png))
+
+        # 3. _prune_poster_cache enforces max_bytes quota, TTL expiry, and stale .*.tmp cleanup.
+        prune_dir = os.path.join(self.tmp.name, "prune_test")
+        os.makedirs(prune_dir, mode=0o700, exist_ok=True)
+        now = time.time()
+        f1 = os.path.join(prune_dir, "1" * 32 + ".png")
+        f2 = os.path.join(prune_dir, "2" * 32 + ".png")
+        f_exp = os.path.join(prune_dir, "3" * 32 + ".png")
+        f_tmp = os.path.join(prune_dir, ".stale.tmp")
+        for path, size, mtime in (
+            (f1, 600, now - 10),
+            (f2, 600, now - 2),
+            (f_exp, 100, now - (kodi.POSTER_CACHE_TTL + 100)),
+            (f_tmp, 100, now - 120),
+        ):
+            with open(path, "wb") as fh:
+                fh.write(b"x" * size)
+            os.utime(path, (mtime, mtime))
+
+        kodi._prune_poster_cache(prune_dir, max_files=16, max_bytes=800)
+        self.assertTrue(os.path.exists(f2))      # newest fits in 800 bytes
+        self.assertFalse(os.path.exists(f1))     # older exceeds 800-byte cap
+        self.assertFalse(os.path.exists(f_exp))  # expired by TTL
+        self.assertFalse(os.path.exists(f_tmp))  # stale .*.tmp cleaned
+
+        # 4. Symlink cache dir is refused by _ensure_private_dir.
+        real_dir = os.path.join(self.tmp.name, "real_target")
+        os.makedirs(real_dir, mode=0o700)
+        sym_dir = os.path.join(self.tmp.name, "symlink_cache")
+        os.symlink(real_dir, sym_dir)
+        with self.assertRaises(OSError):
+            kodi._ensure_private_dir(sym_dir)
 
 
 if __name__ == "__main__":

@@ -75,12 +75,22 @@ Panel {
     return h > 0 ? h + "h " + (m % 60) + "m" : m + "m"
   }
 
-  // Posters are validated, byte/time-capped, and cached locally by the Python
-  // backend before reaching QML. Refuse any remote scheme here so Qt's Image
-  // loader never initiates network requests outside backend.sh's safeguards.
+  // Posters are validated, sanitized, byte/time-capped, and cached locally by
+  // the Python backend before reaching QML. Refuse any remote scheme, query,
+  // fragment, traversal sequence, or unexpected filename here so Qt's Image
+  // loader only opens verified local cache files.
   function safePosterUrl(u) {
-    if (typeof u !== "string") return ""
-    return u.indexOf("file:///") === 0 ? u : ""
+    if (typeof u !== "string" || u.length > 4096) return ""
+    if (!/^file:\/\/\/[^\x00-\x1f?#]+\/[0-9a-f]{32}\.(jpg|png|webp|gif)$/.test(u)) return ""
+    var lower = u.toLowerCase()
+    if (lower.indexOf("..") !== -1
+        || lower.indexOf("%2e") !== -1
+        || lower.indexOf("%2f") !== -1
+        || lower.indexOf("%5c") !== -1
+        || lower.indexOf("\\") !== -1) {
+      return ""
+    }
+    return u
   }
 
   KodiService {
@@ -305,7 +315,7 @@ Panel {
               Text {
                 textFormat: Text.PlainText
                 Layout.fillWidth: true
-                text: modelData.title
+                text: modelData.title || ""
                 color: root.foreground
                 font.family: root.fontFamily
                 font.bold: true
@@ -327,7 +337,8 @@ Panel {
                 visible: !!modelData.source
                 // Host only. The backend never emits the stream URL: on this
                 // setup it carries a live Jellyfin ApiKey query parameter.
-                text: modelData.type + " · " + (modelData.source || "")
+                text: (modelData.type || "") + " · " + (modelData.source || "")
+                elide: Text.ElideRight
                 color: root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
