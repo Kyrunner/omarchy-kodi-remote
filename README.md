@@ -117,9 +117,12 @@ delaying or faulting control state (`Panel.qml` refuses any non-`file:///` schem
   `config.json`. Plain `http://` still requires private/loopback addresses and refuses proxies.
 - **No credentials, no redirects:** Kodi Basic-auth headers are never sent on poster requests, URLs
   with embedded credentials are refused, and 3xx redirects are rejected.
-- **Byte and time caps:** downloads are capped at 1 MiB and a 3s whole-request deadline (6s total
-  worker budget, 10s `backend.sh` wall-clock cap), and non-raster payloads (including HTML and SVG)
-  are rejected before reaching Qt.
+- **Byte, dimension, and time caps:** downloads are capped at 1 MiB and a 3s whole-request deadline
+  (6s total worker budget, 10s `backend.sh` wall-clock cap). Before caching — and again before
+  serving any cached file to Qt — raster headers (JPEG/PNG/WebP/GIF) are parsed without
+  decompressing pixel data and refused if non-raster, malformed, wider/taller than 2048 px, over
+  4 Mi pixels, or over 16 MiB of decoded pixel memory, so Qt never decodes an oversized image or
+  decompression bomb. `Panel.qml` also caps both `sourceSize.width` and `sourceSize.height`.
 
 > **Editing `Panel.qml` requires `omarchy-restart-shell`.** Plugin hot-reload picks up `backend.sh`
 > and the Python helpers but keeps serving a cached compile of the QML — the edit appears to do

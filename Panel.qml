@@ -276,8 +276,9 @@ Panel {
               spacing: Style.space(10)
 
               // Series poster for episodes, the item's own for films — unwrapped,
-              // destination-validated, byte/time-capped, and cached locally by
-              // the backend so QML only ever loads a verified local file:///.
+              // destination-validated, byte/time/dimension-capped, and cached
+              // locally by the backend so QML only ever loads a verified,
+              // allocation-bounded local file:///.
               //
               // Do NOT gate `visible` on `status === Image.Ready`: an Image that
               // starts invisible at zero layout width is never driven to load, so the
@@ -288,7 +289,8 @@ Panel {
                 Layout.alignment: Qt.AlignTop
                 visible: posterSource !== ""
                 source: posterSource
-                sourceSize.width: Style.space(120)  // 2x the slot: stays crisp on HiDPI
+                sourceSize.width: Style.space(120)   // 2x the slot: stays crisp on HiDPI
+                sourceSize.height: Style.space(180)  // bound both axes while keeping aspect ratio
                 Layout.preferredWidth: Style.space(60)
                 Layout.preferredHeight: Style.space(90)   // posters are 2:3
                 fillMode: Image.PreserveAspectFit

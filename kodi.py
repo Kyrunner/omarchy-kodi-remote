@@ -20,11 +20,13 @@ import os
 import pathlib
 import socket
 import stat
+import struct
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 # Short on purpose: a sleeping Kodi must not wedge the widget's poll. The bar
 # polls every few seconds, so a long timeout would stack requests.
@@ -43,9 +45,13 @@ POSTER_MAX_HEIGHT = 180
 # before parsing so a hostile endpoint cannot exhaust memory.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
-# Scaled posters are ~23 KiB (originals ~250 KiB); cap poster downloads and the
-# local cache tightly before anything reaches Qt's image loader.
+# Scaled posters are ~23 KiB (originals ~250 KiB); cap poster downloads,
+# decoded raster geometry, and the local cache tightly before anything reaches
+# Qt's image loader.
 MAX_POSTER_BYTES = 1 * 1024 * 1024
+MAX_POSTER_DIMENSION = 2048
+MAX_POSTER_PIXELS = 4 * 1024 * 1024
+MAX_POSTER_DECODED_BYTES = 16 * 1024 * 1024
 POSTER_CACHE_TTL = 3600
 MAX_CACHED_POSTERS = 16
 
@@ -675,6 +681,17 @@ def _poster_policy(poster_url, ctl, stream_url=None):
     raise EndpointRefused(_POSTER_DEST_MSG)
 
 
+_PNG_COLOR_BIT_DEPTHS = {
+    0: (1, 2, 4, 8, 16),
+    2: (8, 16),
+    3: (1, 2, 4, 8),
+    4: (8, 16),
+    6: (8, 16),
+}
+_JPEG_SOF_MARKERS = frozenset((0xC0, 0xC1, 0xC2, 0xC3, 0xC9, 0xCA, 0xCB))
+_JPEG_UNSUPPORTED_SOF_MARKERS = frozenset((0xC5, 0xC6, 0xC7, 0xCD, 0xCE, 0xCF, 0xDE))
+
+
 def _detect_image_ext(data):
     """Identify supported raster image formats by magic bytes; refuse everything
     else (HTML, SVG/XML, JSON, scripts)."""
@@ -687,6 +704,328 @@ def _detect_image_ext(data):
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return ".webp"
     return None
+
+
+def _parse_png_info(data):
+    """Return (max_width, max_height, bytes_per_pixel) for a valid PNG, or None."""
+    if len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    ihdr_len = struct.unpack_from(">I", data, 8)[0]
+    if ihdr_len != 13 or data[12:16] != b"IHDR":
+        return None
+    width, height, bit_depth, color_type, compression, filt, interlace = (
+        struct.unpack_from(">IIBBBBB", data, 16)
+    )
+    if width <= 0 or height <= 0:
+        return None
+    if bit_depth not in _PNG_COLOR_BIT_DEPTHS.get(color_type, ()):
+        return None
+    if compression != 0 or filt != 0 or interlace not in (0, 1):
+        return None
+    expected_crc = zlib.crc32(data[12:29]) & 0xFFFFFFFF
+    actual_crc = struct.unpack_from(">I", data, 29)[0]
+    if actual_crc != expected_crc:
+        return None
+
+    # Walk chunk framing without decompressing IDAT so truncated files or
+    # oversized APNG fcTL frames cannot slip past IHDR.
+    max_w, max_h = width, height
+    pos = 33
+    saw_idat = False
+    n = len(data)
+    while pos + 12 <= n:
+        chunk_len = struct.unpack_from(">I", data, pos)[0]
+        chunk_type = data[pos + 4 : pos + 8]
+        chunk_end = pos + 12 + chunk_len
+        if chunk_end > n:
+            return None
+        if chunk_type == b"IHDR":
+            return None
+        if chunk_type == b"IDAT":
+            saw_idat = True
+        elif chunk_type == b"fcTL":
+            if chunk_len != 26:
+                return None
+            _seq, fw, fh, fx, fy = struct.unpack_from(">IIIII", data, pos + 8)
+            if fw <= 0 or fh <= 0:
+                return None
+            max_w = max(max_w, fw, fx + fw)
+            max_h = max(max_h, fh, fy + fh)
+        elif chunk_type == b"IEND":
+            if chunk_len != 0 or not saw_idat:
+                return None
+            return (max_w, max_h, 8 if bit_depth == 16 else 4)
+        pos = chunk_end
+    return None
+
+
+def _parse_jpeg_info(data):
+    """Return (width, height, bytes_per_pixel) for a valid JPEG, or None."""
+    if len(data) < 4 or not data.startswith(b"\xff\xd8"):
+        return None
+    pos = 2
+    dims = None
+    bpp = 4
+    saw_sos = False
+    n = len(data)
+    while pos < n:
+        if data[pos] != 0xFF:
+            return None
+        while pos < n and data[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            return None
+        marker = data[pos]
+        pos += 1
+        if marker == 0x00 or marker == 0xD8:
+            return None
+        if marker == 0xD9:
+            break
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            continue
+        if pos + 2 > n:
+            return None
+        seg_len = struct.unpack_from(">H", data, pos)[0]
+        if seg_len < 2 or pos + seg_len > n:
+            return None
+        if marker == 0xDA:
+            if dims is None:
+                return None
+            saw_sos = True
+            break
+        if marker in _JPEG_UNSUPPORTED_SOF_MARKERS:
+            return None
+        if marker in _JPEG_SOF_MARKERS:
+            if dims is not None or seg_len < 8:
+                return None
+            precision, height, width, components = struct.unpack_from(
+                ">BHHB", data, pos + 2
+            )
+            if (
+                not (2 <= precision <= 16)
+                or width <= 0
+                or height <= 0
+                or components < 1
+                or seg_len != 8 + 3 * components
+            ):
+                return None
+            dims = (width, height)
+            bpp = 8 if precision > 8 else 4
+        pos += seg_len
+    if dims is None or not saw_sos:
+        return None
+    return (dims[0], dims[1], bpp)
+
+
+def _skip_gif_subblocks(data, pos):
+    n = len(data)
+    while pos < n:
+        size = data[pos]
+        pos += 1
+        if size == 0:
+            return pos
+        pos += size
+        if pos > n:
+            return None
+    return None
+
+
+def _parse_gif_info(data):
+    """Return (max_width, max_height, bytes_per_pixel) for a valid GIF, or None."""
+    if len(data) < 13 or not data.startswith((b"GIF87a", b"GIF89a")):
+        return None
+    ls_w, ls_h, packed = struct.unpack_from("<HHB", data, 6)
+    if ls_w <= 0 or ls_h <= 0:
+        return None
+    max_w, max_h = ls_w, ls_h
+    pos = 13
+    n = len(data)
+    if packed & 0x80:
+        pos += 3 * (1 << ((packed & 0x07) + 1))
+        if pos > n:
+            return None
+    frames = 0
+    while pos < n:
+        sentinel = data[pos]
+        pos += 1
+        if sentinel == 0x3B:
+            break
+        if sentinel == 0x21:
+            if pos >= n:
+                return None
+            pos += 1  # extension label
+            pos = _skip_gif_subblocks(data, pos)
+            if pos is None:
+                return None
+        elif sentinel == 0x2C:
+            if pos + 9 > n:
+                return None
+            left, top, iw, ih, ipacked = struct.unpack_from("<HHHHB", data, pos)
+            pos += 9
+            if iw <= 0 or ih <= 0:
+                return None
+            frames += 1
+            max_w = max(max_w, iw, left + iw)
+            max_h = max(max_h, ih, top + ih)
+            if ipacked & 0x80:
+                pos += 3 * (1 << ((ipacked & 0x07) + 1))
+                if pos > n:
+                    return None
+            if pos >= n:
+                return None
+            pos += 1  # LZW minimum code size
+            pos = _skip_gif_subblocks(data, pos)
+            if pos is None:
+                return None
+        else:
+            return None
+    if frames < 1:
+        return None
+    return (max_w, max_h, 4)
+
+
+def _parse_vp8_dims(chunk):
+    if len(chunk) < 10:
+        return None
+    if (chunk[0] & 1) != 0 or chunk[3:6] != b"\x9d\x01\x2a":
+        return None
+    w = struct.unpack_from("<H", chunk, 6)[0] & 0x3FFF
+    h = struct.unpack_from("<H", chunk, 8)[0] & 0x3FFF
+    if w <= 0 or h <= 0:
+        return None
+    return (w, h)
+
+
+def _parse_vp8l_dims(chunk):
+    if len(chunk) < 5 or chunk[0] != 0x2F:
+        return None
+    bits = struct.unpack_from("<I", chunk, 1)[0]
+    w = (bits & 0x3FFF) + 1
+    h = ((bits >> 14) & 0x3FFF) + 1
+    return (w, h)
+
+
+def _parse_webp_info(data):
+    """Return (max_width, max_height, bytes_per_pixel) for a valid WebP, or None."""
+    if len(data) < 20 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return None
+    riff_size = struct.unpack_from("<I", data, 4)[0]
+    end = 8 + riff_size
+    if riff_size < 12 or end > len(data):
+        return None
+    fourcc = data[12:16]
+    chunk_size = struct.unpack_from("<I", data, 16)[0]
+    payload_end = 20 + chunk_size
+    if payload_end > end:
+        return None
+
+    if fourcc == b"VP8 ":
+        dims = _parse_vp8_dims(data[20:payload_end])
+        return (dims[0], dims[1], 4) if dims is not None else None
+    if fourcc == b"VP8L":
+        dims = _parse_vp8l_dims(data[20:payload_end])
+        return (dims[0], dims[1], 4) if dims is not None else None
+    if fourcc != b"VP8X" or chunk_size != 10:
+        return None
+    if data[21:24] != b"\x00\x00\x00":
+        return None
+
+    max_w = 1 + (data[24] | (data[25] << 8) | (data[26] << 16))
+    max_h = 1 + (data[27] | (data[28] << 8) | (data[29] << 16))
+    pos = payload_end + (chunk_size & 1)
+    saw_image = False
+
+    def _scan_chunks(start, limit, allow_anmf):
+        nonlocal max_w, max_h, saw_image
+        cur = start
+        while cur < limit:
+            if cur + 8 > limit:
+                return False
+            c_fourcc = data[cur : cur + 4]
+            c_size = struct.unpack_from("<I", data, cur + 4)[0]
+            c_start = cur + 8
+            c_end = c_start + c_size
+            if c_end > limit:
+                return False
+            if c_fourcc == b"VP8 ":
+                d = _parse_vp8_dims(data[c_start:c_end])
+                if d is None:
+                    return False
+                max_w = max(max_w, d[0])
+                max_h = max(max_h, d[1])
+                saw_image = True
+            elif c_fourcc == b"VP8L":
+                d = _parse_vp8l_dims(data[c_start:c_end])
+                if d is None:
+                    return False
+                max_w = max(max_w, d[0])
+                max_h = max(max_h, d[1])
+                saw_image = True
+            elif c_fourcc == b"ANMF":
+                if not allow_anmf or c_size < 16:
+                    return False
+                fx = 2 * (data[c_start] | (data[c_start + 1] << 8) | (data[c_start + 2] << 16))
+                fy = 2 * (data[c_start + 3] | (data[c_start + 4] << 8) | (data[c_start + 5] << 16))
+                fw = 1 + (data[c_start + 6] | (data[c_start + 7] << 8) | (data[c_start + 8] << 16))
+                fh = 1 + (data[c_start + 9] | (data[c_start + 10] << 8) | (data[c_start + 11] << 16))
+                max_w = max(max_w, fw, fx + fw)
+                max_h = max(max_h, fh, fy + fh)
+                if not _scan_chunks(c_start + 16, c_end, False):
+                    return False
+            cur = c_end + (c_size & 1)
+        return True
+
+    if not _scan_chunks(pos, end, True) or not saw_image:
+        return None
+    return (max_w, max_h, 4)
+
+
+def _inspect_image(data):
+    """Identify supported raster format and decoded pixel geometry from headers
+    without decompressing pixel data.
+
+    Returns `(ext, width, height, bytes_per_pixel)` or `None`.
+    """
+    ext = _detect_image_ext(data)
+    if ext is None:
+        return None
+    if ext == ".png":
+        info = _parse_png_info(data)
+    elif ext == ".jpg":
+        info = _parse_jpeg_info(data)
+    elif ext == ".gif":
+        info = _parse_gif_info(data)
+    elif ext == ".webp":
+        info = _parse_webp_info(data)
+    else:
+        return None
+    if info is None:
+        return None
+    return (ext, info[0], info[1], info[2])
+
+
+def _validate_poster_image(
+    data,
+    max_dim=MAX_POSTER_DIMENSION,
+    max_pixels=MAX_POSTER_PIXELS,
+    max_decoded_bytes=MAX_POSTER_DECODED_BYTES,
+):
+    """Verify raster format and bound decoded pixel allocation before Qt ever
+    opens the cached file. Returns `(ext, width, height)` or raises
+    `EndpointRefused`."""
+    inspected = _inspect_image(data)
+    if inspected is None:
+        raise EndpointRefused("unsupported poster format")
+    ext, width, height, bpp = inspected
+    pixels = width * height
+    if (
+        width > max_dim
+        or height > max_dim
+        or pixels > max_pixels
+        or pixels * bpp > max_decoded_bytes
+    ):
+        raise EndpointRefused("poster dimensions too large")
+    return (ext, width, height)
 
 
 def _default_poster_cache_dir():
@@ -733,21 +1072,53 @@ def _ensure_private_dir(path):
     return str(p.resolve())
 
 
-def _lookup_cached_poster(cache_dir, key, max_bytes=MAX_POSTER_BYTES):
+def _lookup_cached_poster(
+    cache_dir,
+    key,
+    max_bytes=MAX_POSTER_BYTES,
+    max_dim=MAX_POSTER_DIMENSION,
+    max_pixels=MAX_POSTER_PIXELS,
+    max_decoded_bytes=MAX_POSTER_DECODED_BYTES,
+):
     uid = os.getuid()
     now = time.time()
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     for ext in (".jpg", ".png", ".webp", ".gif"):
         candidate = os.path.join(cache_dir, key + ext)
+        fd = -1
         try:
-            st = os.lstat(candidate)
+            fd = os.open(candidate, open_flags)
+            st = os.fstat(fd)
+            if not (
+                stat.S_ISREG(st.st_mode)
+                and st.st_uid == uid
+                and 0 < st.st_size <= max_bytes
+                and (now - st.st_mtime) < POSTER_CACHE_TTL
+            ):
+                continue
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw = fh.read(max_bytes + 1)
         except OSError:
             continue
-        if (
-            stat.S_ISREG(st.st_mode)
-            and st.st_uid == uid
-            and 0 < st.st_size <= max_bytes
-            and (now - st.st_mtime) < POSTER_CACHE_TTL
-        ):
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if not raw or len(raw) > max_bytes:
+            continue
+        try:
+            validated_ext, _w, _h = _validate_poster_image(
+                raw,
+                max_dim=max_dim,
+                max_pixels=max_pixels,
+                max_decoded_bytes=max_decoded_bytes,
+            )
+        except EndpointRefused:
+            continue
+        if validated_ext == ext:
             return pathlib.Path(candidate).as_uri()
     return None
 
@@ -829,6 +1200,9 @@ def cached_poster(
     stream_url=None,
     max_bytes=MAX_POSTER_BYTES,
     cache_dir=None,
+    max_dim=MAX_POSTER_DIMENSION,
+    max_pixels=MAX_POSTER_PIXELS,
+    max_decoded_bytes=MAX_POSTER_DECODED_BYTES,
 ):
     """Validate `poster_url` against destination policy (without network I/O)
     and check the local poster cache. Returns `(key, local_file_uri_or_empty)`."""
@@ -852,7 +1226,14 @@ def cached_poster(
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
         return (key, "")
     resolved_cache_dir = str(p.resolve())
-    cached = _lookup_cached_poster(resolved_cache_dir, key, max_bytes=max_bytes)
+    cached = _lookup_cached_poster(
+        resolved_cache_dir,
+        key,
+        max_bytes=max_bytes,
+        max_dim=max_dim,
+        max_pixels=max_pixels,
+        max_decoded_bytes=max_decoded_bytes,
+    )
     return (key, cached or "")
 
 
@@ -864,9 +1245,13 @@ def fetch_poster(
     deadline=None,
     max_bytes=MAX_POSTER_BYTES,
     cache_dir=None,
+    max_dim=MAX_POSTER_DIMENSION,
+    max_pixels=MAX_POSTER_PIXELS,
+    max_decoded_bytes=MAX_POSTER_DECODED_BYTES,
 ):
-    """Validate, download (with strict destination/byte/time caps), verify as a
-    raster image, and locally cache a poster. Returns a local `file:///` URI."""
+    """Validate, download (with strict destination/byte/time caps), verify
+    raster format and decoded pixel dimensions, and locally cache a poster.
+    Returns a local `file:///` URI."""
     req_deadline = _effective_deadline(timeout, deadline)
     http_validator, https_validator, allow_https_proxy = _poster_policy(
         poster_url, ctl, stream_url=stream_url
@@ -874,7 +1259,14 @@ def fetch_poster(
 
     resolved_cache_dir = _ensure_private_dir(cache_dir or _default_poster_cache_dir())
     key = poster_key(poster_url)
-    cached = _lookup_cached_poster(resolved_cache_dir, key, max_bytes=max_bytes)
+    cached = _lookup_cached_poster(
+        resolved_cache_dir,
+        key,
+        max_bytes=max_bytes,
+        max_dim=max_dim,
+        max_pixels=max_pixels,
+        max_decoded_bytes=max_decoded_bytes,
+    )
     if cached is not None:
         return cached
 
@@ -909,9 +1301,12 @@ def fetch_poster(
             raise Unreachable("timed out")
         raise Unreachable("unreachable")
 
-    ext = _detect_image_ext(raw)
-    if ext is None:
-        raise EndpointRefused("unsupported poster format")
+    ext, _w, _h = _validate_poster_image(
+        raw,
+        max_dim=max_dim,
+        max_pixels=max_pixels,
+        max_decoded_bytes=max_decoded_bytes,
+    )
 
     dst_path = os.path.join(resolved_cache_dir, key + ext)
     tmp_path = None

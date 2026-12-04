@@ -13,13 +13,15 @@
 4. Whole-request deadlines bound slowly streaming RPC and poster responses
    (headers, bodies, chunked transfers, and backend.sh workers).
 5. Poster metadata is destination-validated, byte/time-capped, raster-verified,
-   and cached locally so QML never fetches arbitrary HTTP(S) destinations.
+   dimension/allocation-bounded, and cached locally so QML never fetches
+   arbitrary HTTP(S) destinations or decodes oversized images.
 """
 import http.server
 import json
 import os
 import pathlib
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,7 @@ import threading
 import time
 import unittest
 from urllib.parse import quote
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -41,6 +44,80 @@ TINY_PNG = (
     b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
     b"\x00\x00\x00\x00IEND\xaeB`\x82"
 )
+
+
+def _png_chunk(chunk_type, payload):
+    crc = zlib.crc32(chunk_type + payload) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + chunk_type + payload + struct.pack(">I", crc)
+
+
+def _make_png(width, height, bit_depth=8, color_type=2, extra_chunks=()):
+    ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, 0)
+    idat = zlib.compress(b"\x00\x00\x00\x00")
+    parts = [b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", ihdr)]
+    parts.extend(extra_chunks)
+    parts.append(_png_chunk(b"IDAT", idat))
+    parts.append(_png_chunk(b"IEND", b""))
+    return b"".join(parts)
+
+
+def _make_jpeg(width, height, sof_marker=0xC0, precision=8, app1_payload=None):
+    parts = [b"\xff\xd8"]
+    if app1_payload is not None:
+        parts.append(b"\xff\xe1" + struct.pack(">H", len(app1_payload) + 2) + app1_payload)
+    # 3-component SOF segment (length = 8 + 3*3 = 17)
+    sof_body = struct.pack(">BHHB", precision, height, width, 3) + (
+        b"\x01\x11\x00\x02\x11\x01\x03\x11\x01"
+    )
+    parts.append(bytes([0xFF, sof_marker]) + struct.pack(">H", len(sof_body) + 2) + sof_body)
+    # Minimal SOS + EOI
+    sos_body = b"\x03\x01\x00\x02\x11\x03\x11\x00\x3f\x00"
+    parts.append(b"\xff\xda" + struct.pack(">H", len(sos_body) + 2) + sos_body)
+    parts.append(b"\x00\xff\xd9")
+    return b"".join(parts)
+
+
+def _make_gif(ls_w, ls_h, frame_w=None, frame_h=None, left=0, top=0):
+    fw = ls_w if frame_w is None else frame_w
+    fh = ls_h if frame_h is None else frame_h
+    return (
+        b"GIF89a"
+        + struct.pack("<HHBBB", ls_w, ls_h, 0x00, 0, 0)
+        + b"\x2c"
+        + struct.pack("<HHHHB", left, top, fw, fh, 0x00)
+        + b"\x02\x02\x4c\x01\x00\x3b"
+    )
+
+
+def _make_webp_vp8(width, height):
+    vp8 = b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", width, height)
+    body = b"WEBP" + b"VP8 " + struct.pack("<I", len(vp8)) + vp8
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def _make_webp_vp8l(width, height):
+    bits = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14)
+    vp8l = b"\x2f" + struct.pack("<I", bits)
+    pad = b"\x00" if (len(vp8l) & 1) else b""
+    body = b"WEBP" + b"VP8L" + struct.pack("<I", len(vp8l)) + vp8l + pad
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def _make_webp_vp8x(canvas_w, canvas_h, inner_chunk_fourcc, inner_payload):
+    cw = canvas_w - 1
+    ch = canvas_h - 1
+    vp8x = bytes([
+        0x00, 0x00, 0x00, 0x00,
+        cw & 0xFF, (cw >> 8) & 0xFF, (cw >> 16) & 0xFF,
+        ch & 0xFF, (ch >> 8) & 0xFF, (ch >> 16) & 0xFF,
+    ])
+    pad = b"\x00" if (len(inner_payload) & 1) else b""
+    body = (
+        b"WEBP"
+        + b"VP8X" + struct.pack("<I", len(vp8x)) + vp8x
+        + inner_chunk_fourcc + struct.pack("<I", len(inner_payload)) + inner_payload + pad
+    )
+    return b"RIFF" + struct.pack("<I", len(body)) + body
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -224,6 +301,69 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = b"NOT_AN_IMAGE_PAYLOAD_1234567890"
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/poster/bomb_png"):
+            body = _make_png(5000, 5000)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/poster/bomb_jpg"):
+            body = _make_jpeg(4000, 3000)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/poster/bomb_gif"):
+            body = _make_gif(16, 16, frame_w=3000, frame_h=3000)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/gif")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/poster/bomb_webp"):
+            body = _make_webp_vp8l(4000, 4000)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/webp")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/poster/ok_jpg"):
+            body = _make_jpeg(120, 180)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/poster/ok_gif"):
+            body = _make_gif(120, 180)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/gif")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/poster/ok_webp"):
+            body = _make_webp_vp8(120, 180)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/webp")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
             self.end_headers()
@@ -645,6 +785,144 @@ class KodiNetworkSafety(unittest.TestCase):
             self.assertIn("unsupported poster format", str(cm.exception))
         self.assertEqual(os.listdir(self.cache_dir), [])
 
+    def test_poster_bounded_raster_formats_are_accepted_and_cached(self):
+        ctl = {"url": BASE, "user": "u", "password": "p"}
+        for path, expected_ext in (
+            ("/poster/ok.png", ".png"),
+            ("/poster/ok_jpg", ".jpg"),
+            ("/poster/ok_gif", ".gif"),
+            ("/poster/ok_webp", ".webp"),
+        ):
+            uri = kodi.fetch_poster(ctl, BASE + path, cache_dir=self.cache_dir)
+            self.assertTrue(uri.startswith("file:///"), uri)
+            self.assertTrue(uri.endswith(expected_ext), uri)
+            _key, cached = kodi.cached_poster(ctl, BASE + path, cache_dir=self.cache_dir)
+            self.assertEqual(cached, uri)
+
+    def test_poster_oversized_dimensions_are_refused_before_caching(self):
+        ctl = {"url": BASE, "user": "u", "password": "p"}
+        for path in (
+            "/poster/bomb_png",
+            "/poster/bomb_jpg",
+            "/poster/bomb_gif",
+            "/poster/bomb_webp",
+        ):
+            with self.assertRaises(kodi.EndpointRefused, msg=path) as cm:
+                kodi.fetch_poster(ctl, BASE + path, cache_dir=self.cache_dir)
+            self.assertIn("poster dimensions too large", str(cm.exception))
+        self.assertEqual(os.listdir(self.cache_dir), [])
+
+    def test_poster_image_validator_catches_tricky_containers_and_depth(self):
+        # 1. Exact boundary 2048x2048 @ 8-bit (16 MiB RGBA) passes, 2049 fails.
+        self.assertEqual(
+            kodi._validate_poster_image(_make_png(2048, 2048)),
+            (".png", 2048, 2048),
+        )
+        with self.assertRaises(kodi.EndpointRefused) as cm:
+            kodi._validate_poster_image(_make_png(2049, 1))
+        self.assertIn("poster dimensions too large", str(cm.exception))
+
+        # 2. 16-bit PNG doubles decoded bytes/pixel: 2048x2048 -> 32 MiB > 16 MiB.
+        with self.assertRaises(kodi.EndpointRefused) as cm:
+            kodi._validate_poster_image(_make_png(2048, 2048, bit_depth=16, color_type=6))
+        self.assertIn("poster dimensions too large", str(cm.exception))
+        self.assertEqual(
+            kodi._validate_poster_image(_make_png(1024, 2048, bit_depth=16, color_type=6)),
+            (".png", 1024, 2048),
+        )
+
+        # 3. APNG fcTL frame larger than small IHDR must not bypass bounds.
+        big_fctl = _png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", 0, 3000, 3000, 0, 0, 1, 30, 0, 0))
+        with self.assertRaises(kodi.EndpointRefused) as cm:
+            kodi._validate_poster_image(_make_png(16, 16, extra_chunks=(big_fctl,)))
+        self.assertIn("poster dimensions too large", str(cm.exception))
+
+        # 4. JPEG with small EXIF thumbnail inside APP1 cannot mask oversized main SOF.
+        thumb = _make_jpeg(16, 16)
+        big_with_thumb = _make_jpeg(3000, 100, app1_payload=b"Exif\x00\x00" + thumb)
+        with self.assertRaises(kodi.EndpointRefused) as cm:
+            kodi._validate_poster_image(big_with_thumb)
+        self.assertIn("poster dimensions too large", str(cm.exception))
+        # And valid JPEG with APP1 thumbnail passes with main image dims.
+        ok_with_thumb = _make_jpeg(180, 270, app1_payload=b"Exif\x00\x00" + thumb)
+        self.assertEqual(kodi._validate_poster_image(ok_with_thumb), (".jpg", 180, 270))
+
+        # 5. WebP VP8X with tiny canvas cannot hide oversized embedded VP8L or ANMF frame.
+        big_vp8l_payload = b"\x2f" + struct.pack("<I", (3000 - 1) | ((3000 - 1) << 14))
+        vp8x_big_vp8l = _make_webp_vp8x(16, 16, b"VP8L", big_vp8l_payload)
+        with self.assertRaises(kodi.EndpointRefused) as cm:
+            kodi._validate_poster_image(vp8x_big_vp8l)
+        self.assertIn("poster dimensions too large", str(cm.exception))
+
+        fw, fh = 2500 - 1, 100 - 1
+        anmf_hdr = bytes([
+            0, 0, 0, 0, 0, 0,
+            fw & 0xFF, (fw >> 8) & 0xFF, (fw >> 16) & 0xFF,
+            fh & 0xFF, (fh >> 8) & 0xFF, (fh >> 16) & 0xFF,
+            0, 0, 0, 0,
+        ])
+        small_vp8l = b"\x2f" + struct.pack("<I", 0)
+        anmf_payload = anmf_hdr + b"VP8L" + struct.pack("<I", len(small_vp8l)) + small_vp8l + b"\x00"
+        vp8x_big_anmf = _make_webp_vp8x(16, 16, b"ANMF", anmf_payload)
+        with self.assertRaises(kodi.EndpointRefused) as cm:
+            kodi._validate_poster_image(vp8x_big_anmf)
+        self.assertIn("poster dimensions too large", str(cm.exception))
+
+        # 6. Truncated/corrupt headers with valid magic bytes are refused.
+        for malformed in (
+            b"\x89PNG\r\n\x1a\n" + b"\x00" * 16,
+            b"\xff\xd8\xff\xe0\x00\x10JFIF",
+            b"GIF89a\x01\x00\x01\x00\x00\x00\x00",
+            b"RIFF\x10\x00\x00\x00WEBP",
+        ):
+            with self.assertRaises(kodi.EndpointRefused, msg=malformed) as cm:
+                kodi._validate_poster_image(malformed)
+            self.assertIn("unsupported poster format", str(cm.exception))
+
+    def test_cached_poster_refuses_preexisting_oversized_or_corrupt_cache_file(self):
+        ctl = {"url": BASE, "user": "u", "password": "p"}
+        url = "%s/poster/ok.png" % BASE
+        key = kodi.poster_key(url)
+        os.makedirs(self.cache_dir, mode=0o700, exist_ok=True)
+        poisoned = os.path.join(self.cache_dir, key + ".png")
+
+        # Pre-existing oversized PNG in cache must never be handed to Qt.
+        with open(poisoned, "wb") as fh:
+            fh.write(_make_png(5000, 5000))
+        os.chmod(poisoned, 0o600)
+        self.assertEqual(
+            kodi.cached_poster(ctl, url, cache_dir=self.cache_dir), (key, "")
+        )
+
+        # Even if renamed with a mismatched extension (JPEG bytes in .png), refuse it.
+        with open(poisoned, "wb") as fh:
+            fh.write(_make_jpeg(120, 180))
+        self.assertEqual(
+            kodi.cached_poster(ctl, url, cache_dir=self.cache_dir), (key, "")
+        )
+
+        # artwork worker also ignores oversized responses without caching anything.
+        orig_env = os.environ.get("OMARCHY_KODI_CACHE_DIR")
+        os.environ["OMARCHY_KODI_CACHE_DIR"] = self.cache_dir
+        try:
+            os.unlink(poisoned)
+            Handler.mode = "playing"
+            Handler.rpc_item = {
+                "title": "Example Film",
+                "art": {
+                    "poster": "image://%s/" % quote("%s/poster/bomb_png" % BASE, safe=""),
+                },
+            }
+            self.assertEqual(
+                artwork.fetch_active_posters(ctl, deadline=time.monotonic() + 2.0), {}
+            )
+            self.assertEqual(os.listdir(self.cache_dir), [])
+        finally:
+            if orig_env is None:
+                os.environ.pop("OMARCHY_KODI_CACHE_DIR", None)
+            else:
+                os.environ["OMARCHY_KODI_CACHE_DIR"] = orig_env
+
     def test_poll_poster_state_never_fetches_network_and_degrades_disallowed(self):
         ctl = {"url": BASE, "user": "u", "password": "p"}
         orig_env = os.environ.get("OMARCHY_KODI_CACHE_DIR")
@@ -832,6 +1110,8 @@ class KodiNetworkSafety(unittest.TestCase):
         self.assertIn("function safePosterUrl(", qml)
         self.assertIn('u.indexOf("file:///") === 0', qml)
         self.assertIn("root.safePosterUrl(modelData.poster_url)", qml)
+        self.assertIn("sourceSize.width:", qml)
+        self.assertIn("sourceSize.height:", qml)
         self.assertNotIn("source: modelData.poster_url", qml)
 
     def test_kodi_service_qml_decouples_artwork_and_queues_post_control_refresh(self):
