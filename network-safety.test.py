@@ -1823,6 +1823,112 @@ class KodiNetworkSafety(unittest.TestCase):
             with self.assertRaises(kodi.EndpointRefused, msg=bad_anon):
                 kodi.rpc({"url": bad_anon}, "Player.GetActivePlayers", timeout=2)
 
+    def test_music_only_config_and_filtering(self):
+        import io
+
+        cfg_path = os.path.join(self.tmp.name, "music_cfg.json")
+        # 1. Default False, accepts True/False, rejects non-boolean values.
+        with open(cfg_path, "w") as fh:
+            json.dump({"url": BASE}, fh)
+        self.assertFalse(kodi.load_config(cfg_path)["music_only"])
+
+        for bval in (True, False):
+            with open(cfg_path, "w") as fh:
+                json.dump({"url": BASE, "music_only": bval}, fh)
+            self.assertIs(kodi.load_config(cfg_path)["music_only"], bval)
+
+        for bad_val in ("true", 1, 0, []):
+            with open(cfg_path, "w") as fh:
+                json.dump({"url": BASE, "music_only": bad_val}, fh)
+            with self.assertRaises(kodi.ConfigError, msg=repr(bad_val)):
+                kodi.load_config(cfg_path)
+
+        # 2. poll.main() and artwork.fetch_active_posters() skip video/picture when music_only=True.
+        orig_cfg_path = kodi.CONFIG_PATH
+        orig_active = kodi.active_players
+        orig_rpc = kodi.rpc
+        orig_passthrough = kodi.passthrough
+        orig_cached = kodi.cached_poster
+        orig_fetch = kodi.fetch_poster
+        orig_stdout = sys.stdout
+
+        kodi.CONFIG_PATH = cfg_path
+        mixed_players = [
+            {"playerid": 1, "type": "video"},
+            {"playerid": 2, "type": "picture"},
+            {"playerid": 3, "type": "audio"},
+        ]
+        get_item_pids = []
+        fetch_urls = []
+
+        def fake_rpc(_ctl, method, params=None, **kw):
+            if method == "Application.GetProperties":
+                return {"result": {"volume": 50, "muted": False}}
+            if method == "Player.GetItem":
+                pid = params["playerid"]
+                get_item_pids.append(pid)
+                return {
+                    "result": {
+                        "item": {
+                            "title": "Item %d" % pid,
+                            "type": "song" if pid == 3 else "movie",
+                            "art": {"poster": "%s/poster_%d.png" % (BASE, pid)},
+                        }
+                    }
+                }
+            if method == "Player.GetProperties":
+                return {"result": {"speed": 1, "time": {}, "totaltime": {}}}
+            return {"result": {}}
+
+        try:
+            kodi.active_players = lambda *a, **kw: list(mixed_players)
+            kodi.rpc = fake_rpc
+            kodi.passthrough = lambda *a, **kw: False
+            kodi.cached_poster = lambda _ctl, url, **kw: (kodi.poster_key(url), "")
+            kodi.fetch_poster = lambda _ctl, url, **kw: (
+                fetch_urls.append(url) or ("file:///tmp/%s.png" % kodi.poster_key(url))
+            )
+
+            # music_only=True -> only audio player (3) is described and fetched
+            with open(cfg_path, "w") as fh:
+                json.dump({"url": BASE, "music_only": True}, fh)
+            buf = io.StringIO()
+            sys.stdout = buf
+            rc = poll.main()
+            sys.stdout = orig_stdout
+            self.assertEqual(rc, 0)
+            out_true = json.loads(buf.getvalue())
+            self.assertEqual([p["playerid"] for p in out_true["players"]], [3])
+            self.assertEqual(get_item_pids, [3])
+
+            get_item_pids.clear()
+            fetch_urls.clear()
+            posters = artwork.fetch_active_posters(kodi.load_config(cfg_path), deadline=time.monotonic() + 2)
+            self.assertEqual(get_item_pids, [3])
+            self.assertEqual(fetch_urls, ["%s/poster_3.png" % BASE])
+            self.assertEqual(list(posters.keys()), [kodi.poster_key("%s/poster_3.png" % BASE)])
+
+            # music_only=False -> all players returned
+            get_item_pids.clear()
+            with open(cfg_path, "w") as fh:
+                json.dump({"url": BASE, "music_only": False}, fh)
+            buf = io.StringIO()
+            sys.stdout = buf
+            rc = poll.main()
+            sys.stdout = orig_stdout
+            self.assertEqual(rc, 0)
+            out_false = json.loads(buf.getvalue())
+            self.assertEqual([p["playerid"] for p in out_false["players"]], [1, 2, 3])
+            self.assertEqual(get_item_pids, [1, 2, 3])
+        finally:
+            sys.stdout = orig_stdout
+            kodi.CONFIG_PATH = orig_cfg_path
+            kodi.active_players = orig_active
+            kodi.rpc = orig_rpc
+            kodi.passthrough = orig_passthrough
+            kodi.cached_poster = orig_cached
+            kodi.fetch_poster = orig_fetch
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

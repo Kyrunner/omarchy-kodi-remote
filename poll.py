@@ -236,10 +236,12 @@ def main():
         ).get("result")
         app = app_res if isinstance(app_res, dict) else {}
         passthrough = kodi.passthrough(ctl, deadline=deadline)
+        music_only = bool(ctl.get("music_only"))
         described = [
             describe(ctl, p, deadline=deadline)
             for p in players
             if p.get("playerid") is not None
+            and (not music_only or p.get("type") == "audio")
         ]
     except kodi.AuthFailed:
         _emit_error("auth failed")

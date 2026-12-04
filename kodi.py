@@ -707,11 +707,16 @@ def load_config(path=None):
                 raise ConfigError("bad config")
             poster_origins.append(cleaned_origin)
 
+    raw_music_only = cfg.get("music_only")
+    if raw_music_only is not None and not isinstance(raw_music_only, bool):
+        raise ConfigError("bad config")
+
     return {
         "url": url,
         "user": user,
         "password": password,
         "poster_origins": poster_origins,
+        "music_only": bool(raw_music_only),
     }
 
 

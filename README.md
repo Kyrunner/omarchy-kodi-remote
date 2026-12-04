@@ -30,6 +30,9 @@ with credentials is permitted only on loopback `127.0.0.0/8` / `::1`). `user` an
 omitted on an unauthenticated RFC 1918 LAN / ULA Kodi host (`http://<kodi-host>:8080`), though leaving a
 media box open on the LAN is worth a second thought.
 
+Optional: add `"music_only": true` (default `false`) to ignore video and picture players so the bar
+widget stays hidden while watching video and only appears for music playback.
+
 ## What it never sends
 
 `Player.GetItem` returns the stream's `file` URL, and on a Kodi that plays from Jellyfin that URL

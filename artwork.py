@@ -36,9 +36,12 @@ def fetch_active_posters(ctl, deadline=None):
 
     posters = {}
     seen_keys = set()
+    music_only = bool(ctl.get("music_only"))
     for player in players[:MAX_ARTWORK_PLAYERS]:
         pid = player.get("playerid")
         if pid is None:
+            continue
+        if music_only and player.get("type") != "audio":
             continue
         if run_deadline - time.monotonic() <= 0:
             break
