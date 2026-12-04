@@ -32,6 +32,7 @@ Item {
   readonly property bool faulted: readiness.faulted
                                   || svc.error === "not configured"
                                   || svc.error === "bad config"
+                                  || svc.error.indexOf("must be https") >= 0
 
   // Seconds since the last AUTHORITATIVE poll. The panel adds this to a player's
   // position_sec so the readout advances every second instead of stepping by

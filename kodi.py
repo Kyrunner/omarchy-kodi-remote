@@ -111,6 +111,7 @@ _LAN_NETS = (
 _PRIVATE_NETS = _LOOPBACK_NETS + _LAN_NETS
 
 _HTTP_PRIVATE_MSG = "url must be https unless it is a private or loopback address"
+_HTTP_LOOPBACK_MSG = "url with credentials must be https unless it is a loopback address"
 _POSTER_DEST_MSG = "poster destination is not allowed"
 
 _DISALLOWED_POSTER_CT_PREFIXES = (
@@ -575,29 +576,31 @@ def _origin(url):
     return (scheme, parts.hostname.lower(), port)
 
 
-def _validate_url(url):
+def _validate_url(url, *, require_loopback=False):
+    ip_check = _is_loopback_ip if require_loopback else _is_private_ip
+    err_msg = _HTTP_LOOPBACK_MSG if require_loopback else _HTTP_PRIVATE_MSG
     if not isinstance(url, str) or not url or len(url) > MAX_POSTER_URL_LEN:
-        raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        raise EndpointRefused(err_msg)
     if _has_control_chars(url):
-        raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        raise EndpointRefused(err_msg)
     try:
         parts = urllib.parse.urlsplit(url)
         port = parts.port
     except ValueError:
-        raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        raise EndpointRefused(err_msg)
     scheme = parts.scheme.lower()
     if scheme not in ("http", "https") or not parts.hostname:
-        raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        raise EndpointRefused(err_msg)
     if parts.username is not None or parts.password is not None:
-        raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        raise EndpointRefused(err_msg)
     if parts.query or parts.fragment:
-        raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        raise EndpointRefused(err_msg)
     if port is not None and not (1 <= port <= 65535):
-        raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        raise EndpointRefused(err_msg)
     if scheme == "http":
         ip = _parse_ip(parts.hostname)
-        if ip is not None and not _is_private_ip(ip):
-            raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        if ip is not None and not ip_check(ip):
+            raise EndpointRefused(err_msg)
 
 
 def _read_bounded(resp, max_bytes, deadline):
@@ -714,17 +717,8 @@ def load_config(path=None):
 
 def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT, deadline=None):
     req_deadline = _effective_deadline(timeout, deadline)
-    base_url = ctl.get("url") if isinstance(ctl, dict) else ""
-    if not isinstance(base_url, str) or not base_url:
-        raise EndpointRefused(_HTTP_PRIVATE_MSG)
-    url = base_url.rstrip("/") + "/jsonrpc"
-    _validate_url(url)
-    body = {"jsonrpc": "2.0", "id": 1, "method": method}
-    if params:
-        body["params"] = params
-    headers = {"Content-Type": "application/json"}
-    user = ctl.get("user") or ""
-    password = ctl.get("password") or ""
+    user = (ctl.get("user") if isinstance(ctl, dict) else None) or ""
+    password = (ctl.get("password") if isinstance(ctl, dict) else None) or ""
     if user or password:
         if (
             not isinstance(user, str)
@@ -733,6 +727,21 @@ def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT, deadline=None):
             or _has_control_chars(password)
         ):
             raise EndpointRefused("invalid credentials")
+    has_creds = bool(user or password)
+    ip_check = _is_loopback_ip if has_creds else _is_private_ip
+    err_msg = _HTTP_LOOPBACK_MSG if has_creds else _HTTP_PRIVATE_MSG
+
+    base_url = ctl.get("url") if isinstance(ctl, dict) else ""
+    if not isinstance(base_url, str) or not base_url:
+        raise EndpointRefused(err_msg)
+    url = base_url.rstrip("/") + "/jsonrpc"
+    _validate_url(url, require_loopback=has_creds)
+
+    body = {"jsonrpc": "2.0", "id": 1, "method": method}
+    if params:
+        body["params"] = params
+    headers = {"Content-Type": "application/json"}
+    if has_creds:
         cred = "%s:%s" % (user, password)
         headers["Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
 
@@ -741,7 +750,11 @@ def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT, deadline=None):
         data=json.dumps(body).encode(),
         headers=headers,
     )
-    opener = _build_opener(req_deadline)
+    opener = _build_opener(
+        req_deadline,
+        http_ip_validator=ip_check,
+        ip_error_msg=err_msg,
+    )
     try:
         with opener.open(req, timeout=_remaining(req_deadline)) as r:
             if r.geturl() != url:

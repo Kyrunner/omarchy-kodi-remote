@@ -3,9 +3,11 @@
 
     python3 network-safety.test.py
 
-1. Basic-auth credentials never travel over plain HTTP outside a private or
-   loopback address: literal public IPs and hostnames resolving to non-private
-   IPs are refused on the connection before any bytes are written.
+1. Basic-auth credentials never travel over plain HTTP outside a loopback
+   address (`127.0.0.0/8`, `::1`): literal non-loopback IPs (including RFC 1918
+   and public IPs) and hostnames resolving to non-loopback IPs are refused on
+   the connection before any bytes are written; unauthenticated plain HTTP is
+   limited to RFC 1918 LAN, IPv6 ULA, and loopback (no link-local or CGNAT).
 2. Redirects are refused rather than followed (replaying Authorization or
    escaping destination validation).
 3. Responses over MAX_RESPONSE_BYTES / MAX_POSTER_BYTES are refused before
@@ -1748,6 +1750,78 @@ class KodiNetworkSafety(unittest.TestCase):
         os.symlink(real_dir, sym_dir)
         with self.assertRaises(OSError):
             kodi._ensure_private_dir(sym_dir)
+
+    def test_credentialed_plain_http_requires_loopback(self):
+        # 1. Credentialed plain HTTP to literal RFC 1918 / ULA IPs must be refused before any network I/O.
+        Handler.seen_auth.clear()
+        for bad_lan in (
+            "http://192.168.50.20:8080",
+            "http://10.0.0.5:8080",
+            "http://172.16.0.5:8080",
+            "http://[fd00::1]:8080",
+        ):
+            with self.assertRaises(kodi.EndpointRefused, msg=bad_lan) as cm:
+                kodi.rpc(
+                    {"url": bad_lan, "user": "u", "password": "p"},
+                    "Player.GetActivePlayers",
+                    timeout=2,
+                )
+            self.assertIn("must be https", str(cm.exception))
+        self.assertEqual(Handler.seen_auth, [])
+
+        # 2. Credentialed plain HTTP to a hostname resolving to RFC 1918 or mixed loopback+RFC 1918
+        #    must fail at socket connect before writing any Authorization header.
+        orig = socket.getaddrinfo
+        try:
+            for fake in (
+                [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.50.20", PORT))],
+                [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", PORT))],
+                [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", PORT)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.50.20", PORT)),
+                ],
+            ):
+                Handler.seen_auth.clear()
+                socket.getaddrinfo = lambda h, p, *a, **kw: fake
+                with self.assertRaises(kodi.EndpointRefused) as cm:
+                    kodi.rpc(
+                        {"url": "http://kodi.local:%d" % PORT, "user": "u", "password": "p"},
+                        "Player.GetActivePlayers",
+                        timeout=2,
+                    )
+                self.assertIn("must be https", str(cm.exception))
+                self.assertEqual(Handler.seen_auth, [])
+
+            # Credentialed loopback via DNS succeeds.
+            socket.getaddrinfo = lambda h, p, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", PORT))
+            ]
+            res = kodi.rpc(
+                {"url": "http://kodi.local:%d" % PORT, "user": "u", "password": "p"},
+                "Player.GetActivePlayers",
+                timeout=2,
+            )
+            self.assertEqual(res["result"], [])
+            self.assertEqual(Handler.seen_auth, ["Basic dTpw"])
+        finally:
+            socket.getaddrinfo = orig
+
+        # 3. Positive and negative URL validation cases:
+        #    - credentialed HTTPS allowed
+        kodi._validate_url("https://192.168.50.20:8443/jsonrpc", require_loopback=True)
+        #    - credentialed loopback HTTP allowed
+        kodi._validate_url(BASE + "/jsonrpc", require_loopback=True)
+        #    - unauthenticated RFC 1918 HTTP allowed
+        kodi._validate_url("http://192.168.50.20:8080/jsonrpc", require_loopback=False)
+        #    - link-local, CGNAT, and public IPs refused even without credentials
+        for bad_anon in (
+            "http://169.254.169.254:8080",
+            "http://[fe80::1]:8080",
+            "http://100.64.0.1:8080",
+            "http://203.0.113.5:8080",
+        ):
+            with self.assertRaises(kodi.EndpointRefused, msg=bad_anon):
+                kodi.rpc({"url": bad_anon}, "Player.GetActivePlayers", timeout=2)
 
 
 if __name__ == "__main__":

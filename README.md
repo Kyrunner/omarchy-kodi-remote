@@ -17,14 +17,17 @@ boot is quiet, a network blip is quiet, and a genuinely dead Kodi still speaks u
 `~/.config/omarchy-kodi/config.json`, mode 600:
 
 ```json
-{ "url": "http://<kodi-host>:8080", "user": "<kodi user>", "password": "<kodi password>" }
+{ "url": "https://<kodi-host>:8443", "user": "<kodi user>", "password": "<kodi password>" }
 ```
 
 On the Kodi box: **Settings → Services → Control → Allow remote control via HTTP**. Without it the
 port still answers and every call returns 401, which surfaces here as `auth failed` rather than
 `unreachable` — the widget names that distinction because the two have completely different fixes.
 
-`user` and `password` may be omitted if Kodi's web server has no authentication, but leaving a
+Because automatic polling transmits HTTP Basic credentials, any non-loopback endpoint with `user` or
+`password` set requires verified `https://` (e.g., via a LAN-only TLS reverse proxy; plain `http://`
+with credentials is permitted only on loopback `127.0.0.0/8` / `::1`). `user` and `password` may be
+omitted on an unauthenticated RFC 1918 LAN / ULA Kodi host (`http://<kodi-host>:8080`), though leaving a
 media box open on the LAN is worth a second thought.
 
 ## What it never sends
@@ -38,10 +41,13 @@ whatever collects Quickshell's logs.
 Credentials reach the Python helpers through the config file *path* (`OMARCHY_KODI_CONFIG`), never
 through argv, so they never appear in `ps` for other users on the box. Config loading refuses
 non-regular files (opened with `O_NONBLOCK`), files over 64 KiB, embedded credentials, query/fragment
-parts, invalid ports, and control characters. Plain `http://` is allowed only when the actual
-connected address is an RFC 1918 LAN, IPv6 ULA, or loopback address — explicitly excluding
-link-local (`169.254.0.0/16`, `fe80::/10`) and CGNAT (`100.64.0.0/10`) ranges — enforced on the
-socket before any Basic-auth header is sent; any other destination requires `https://`. Environment
+parts, invalid ports, and control characters. When `user` or `password` credentials are configured,
+plain `http://` is permitted **only** when the actual connected address is loopback (`127.0.0.0/8` or
+`::1`) so automatic polling can never transmit Basic-auth credentials over cleartext to another
+device after a Wi-Fi or VPN change; any non-loopback credentialed endpoint requires verified `https://`.
+Without credentials, plain `http://` is restricted to RFC 1918 LAN, IPv6 ULA, or loopback addresses
+— explicitly excluding link-local (`169.254.0.0/16`, `fe80::/10`) and CGNAT (`100.64.0.0/10`) ranges
+— enforced on the socket before any request is sent; any other destination requires `https://`. Environment
 proxies are disabled (`ProxyHandler({})`), redirects are never followed, JSON-RPC replies over
 4 MiB are refused before parsing, every request enforces a single whole-request wall-clock deadline
 covering **DNS resolution, TCP connect, TLS handshake, response headers, and body**, `backend.sh`
@@ -84,7 +90,7 @@ cp -r omarchy-kodi-remote ~/.config/omarchy/plugins/ky.kodi-remote
 # 2. Config — mode 600, outside the plugin dir so credentials are never in the repo
 mkdir -p ~/.config/omarchy-kodi
 cat > ~/.config/omarchy-kodi/config.json <<'EOF'
-{ "url": "http://<kodi-host>:8080", "user": "<user>", "password": "<password>" }
+{ "url": "https://<kodi-host>:8443", "user": "<user>", "password": "<password>" }
 EOF
 chmod 600 ~/.config/omarchy-kodi/config.json
 
@@ -213,7 +219,7 @@ reproduced anywhere in this repository.
 ## Credits and trademarks
 
 Icon from [dashboard-icons](https://github.com/homarr-labs/dashboard-icons) (`kodi.svg`, `kodi.png`),
-licensed **Apache-2.0**. The Kodi name and logo are trademarks of the **XBMC Foundation**, used here
+licensed **Apache-2.0** (see `LICENSE-APACHE-2.0`). The Kodi name and logo are trademarks of the **XBMC Foundation**, used here
 for identification only. This plugin is not affiliated with or endorsed by the XBMC Foundation.
 
 Plugin code is MIT — see `LICENSE`.
