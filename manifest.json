@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ky.kodi-remote",
   "name": "Kodi Remote",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "author": "Kyrunner",
   "license": "MIT",
   "description": "What is playing on Kodi, with transport, seek and volume control. Hidden while nothing is playing.",
