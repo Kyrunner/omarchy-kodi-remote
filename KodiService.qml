@@ -2,6 +2,7 @@
 // how any of it is drawn.
 import QtQuick
 import Quickshell.Io
+import "PollState.js" as PollState
 
 Item {
   id: svc
@@ -46,23 +47,33 @@ Item {
     return current.title + (svc.paused ? " (paused)" : "")
   }
 
+  // Coordinates polls, post-control refreshes, and optional artwork fetches.
+  // Named `coord`, NOT `state` (Item.state is a built-in QML property).
+  property var coord: PollState.initialState()
+
   Process {
     id: poll
     command: ["bash", svc.pluginDir + "/backend.sh"]
     running: false
+    onRunningChanged: {
+      if (!running) {
+        var res = PollState.pollExited(svc.coord, Date.now())
+        svc.coord = res.state
+        if (res.startPoll) Qt.callLater(svc.launchPoll)
+      }
+    }
     stdout: StdioCollector {
       onStreamFinished: {
-        var raw = this.text ? this.text.trim() : ""
-        if (raw === "") { svc.stale = svc.count > 0; svc.ok = false; svc.error = "no output"; readiness.failed(); return }
-        try {
-          let d = JSON.parse(raw)
-          svc.ok = !!d.ok
-          svc.error = d.error ? String(d.error) : ""
-          if (d.ok) {
-            svc.players = d.players || []
-            svc.volume = d.volume || 0
-            svc.muted = !!d.muted
-            svc.passthrough = !!d.passthrough
+        var res = PollState.pollStreamFinished(svc.coord, this.text || "", Date.now())
+        svc.coord = res.state
+        if (res.publish) {
+          svc.ok = res.ok
+          svc.error = res.error
+          if (res.ok) {
+            svc.players = res.players
+            svc.volume = res.volume
+            svc.muted = res.muted
+            svc.passthrough = res.passthrough
             svc.stale = false
             svc.tick = 0
             readiness.succeeded()
@@ -70,10 +81,37 @@ Item {
             svc.stale = svc.count > 0   // keep last-known, mark it stale
             readiness.failed()
           }
-        } catch (e) {
-          svc.ok = false; svc.error = "unparseable"; svc.stale = svc.count > 0
-          readiness.failed()
         }
+        if (res.startArtwork) Qt.callLater(svc.launchArtwork)
+        if (res.startPoll) Qt.callLater(svc.launchPoll)
+      }
+    }
+  }
+
+  // Bounded optional artwork worker: fetches and caches verified local poster
+  // files independently of poll and control state so slow or failing artwork
+  // never delays playback/volume updates or faults the widget.
+  Process {
+    id: artwork
+    command: ["bash", svc.pluginDir + "/backend.sh", "artwork"]
+    running: false
+    onRunningChanged: {
+      if (!running) {
+        var res = PollState.artworkExited(svc.coord, svc.players, Date.now())
+        svc.coord = res.state
+        if (res.startArtwork) Qt.callLater(svc.launchArtwork)
+      }
+    }
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var res = PollState.artworkStreamFinished(
+          svc.coord, this.text || "", svc.players, Date.now()
+        )
+        svc.coord = res.state
+        if (res.playersChanged) {
+          svc.players = res.players
+        }
+        if (res.startArtwork) Qt.callLater(svc.launchArtwork)
       }
     }
   }
@@ -96,7 +134,9 @@ Item {
         // Polling straight away reads the PRE-command state, so a mute toggle
         // renders as "still unmuted" and the next poll flips it a beat later.
         // Measured on Kodi 21.3 (Amlogic) 2026-08-13.
-        settle.restart()
+        var res = PollState.controlFinished(svc.coord)
+        svc.coord = res.state
+        if (res.restartSettle) settle.restart()
       }
     }
   }
@@ -107,15 +147,32 @@ Item {
     id: settle
     interval: 400
     repeat: false
-    onTriggered: svc.refresh()
+    onTriggered: svc.requestPoll("settle")
   }
 
-  function refresh() { if (!poll.running) poll.running = true }
+  function launchPoll() {
+    if (!poll.running) poll.running = true
+  }
+
+  function launchArtwork() {
+    if (!artwork.running) artwork.running = true
+  }
+
+  function requestPoll(kind) {
+    var res = PollState.requestRefresh(coord, Date.now(), kind)
+    coord = res.state
+    if (res.startPoll) launchPoll()
+  }
+
+  function refresh() { requestPoll("explicit") }
 
   function control(act) {
     if (action.running || busyKey !== "") return
     busyKey = String(act)
     actionError = ""
+    var res = PollState.controlStarted(coord)
+    coord = res.state
+    if (res.stopSettle) settle.stop()
     action.command = ["bash", pluginDir + "/backend.sh", "control", String(act)]
     action.running = true
   }
@@ -126,7 +183,7 @@ Item {
   Readiness {
     id: readiness
     refreshIntervalSec: Math.max(2, svc.refreshIntervalSec)
-    onPoll: svc.refresh()
+    onPoll: svc.requestPoll("periodic")
   }
 
   // 1 Hz clock for the live position. Gated on an actively playing player so an

@@ -50,6 +50,7 @@ can only be checked by eye on the owner's screen.
 
 ```bash
 ./backend.sh                      # poll
+./backend.sh artwork              # fetch/cache poster artwork for active players
 ./backend.sh control playpause    # playpause next previous stop back30 fwd30 volup voldown mute
 ```
 
@@ -102,10 +103,13 @@ one.
 untouched. Kodi hands out `Format=original`, which on this library is a 249KB poster; the same image
 with `maxHeight` is 23KB.
 
-**Qt never fetches posters over the network.** `poll.py` validates and downloads each poster through
-`kodi.fetch_poster()` under the same network safeguards as JSON-RPC, caches up to 16 verified raster
-images (JPEG/PNG/WebP/GIF) in a private `0700` runtime/cache directory, and hands `Panel.qml` a
-local `file:///` URI (`Panel.qml` refuses any non-`file:///` scheme):
+**Qt never fetches posters over the network, and polls never wait on optional artwork.** `poll.py`
+publishes playback and volume state immediately using only local cache lookups (`kodi.cached_poster()`);
+uncached allowed posters are marked pending for a separate bounded artwork worker
+(`backend.sh artwork` / `artwork.py`), which validates and downloads them independently through
+`kodi.fetch_poster()`, caches up to 16 verified raster images (JPEG/PNG/WebP/GIF) in a private
+`0700` runtime/cache directory, and merges local `file:///` URIs into the active players without
+delaying or faulting control state (`Panel.qml` refuses any non-`file:///` scheme):
 
 - **Destination allowlist:** posters are fetched only from the configured Kodi origin, the active
   stream's origin when it resolves strictly to a LAN address (excluding link-local metadata ranges
@@ -113,9 +117,9 @@ local `file:///` URI (`Panel.qml` refuses any non-`file:///` scheme):
   `config.json`. Plain `http://` still requires private/loopback addresses and refuses proxies.
 - **No credentials, no redirects:** Kodi Basic-auth headers are never sent on poster requests, URLs
   with embedded credentials are refused, and 3xx redirects are rejected.
-- **Byte and time caps:** downloads are capped at 1 MiB and a 3s whole-request deadline (bounded by
-  the overall poll deadline), and non-raster payloads (including HTML and SVG) are rejected before
-  reaching Qt.
+- **Byte and time caps:** downloads are capped at 1 MiB and a 3s whole-request deadline (6s total
+  worker budget, 10s `backend.sh` wall-clock cap), and non-raster payloads (including HTML and SVG)
+  are rejected before reaching Qt.
 
 > **Editing `Panel.qml` requires `omarchy-restart-shell`.** Plugin hot-reload picks up `backend.sh`
 > and the Python helpers but keeps serving a cached compile of the QML — the edit appears to do
@@ -152,7 +156,9 @@ Three quirks cost a debugging round each and are worth knowing before "fixing" t
 - **The amp's level cannot be read back.** CEC is write-only here, so under passthrough the header
   reads `amp volume` rather than a percentage. The buttons work; only the readout is unavailable.
 - **Kodi ACKs a command before applying it.** Polling immediately reads the pre-command state, so
-  `KodiService.qml` waits 400ms before its confirming poll.
+  `KodiService.qml` waits 400ms before its confirming poll. If a poll is already in flight when the
+  settle timer fires, `PollState.js` queues the confirming poll to run immediately once the active
+  poll finishes and ignores the superseded pre-command result.
 
 ## Notes
 

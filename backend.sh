@@ -6,6 +6,7 @@
 # only be checked by eye on the owner's screen.
 #
 #   backend.sh                  poll; print players, volume and mute
+#   backend.sh artwork          fetch/cache poster artwork for active players
 #   backend.sh control <act>    playpause | next | previous | stop
 #                               | back30 | fwd30 | volup | voldown | mute
 #
@@ -53,6 +54,11 @@ case "${1:-poll}" in
   poll)
     run_bounded 15 '{"ok":false,"error":"timed out","players":[]}' \
       python3 "$DIR/poll.py"
+    exit $?
+    ;;
+  artwork)
+    run_bounded 10 '{"ok":false,"error":"timed out","posters":{}}' \
+      python3 "$DIR/artwork.py"
     exit $?
     ;;
   control)

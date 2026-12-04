@@ -33,6 +33,11 @@ POLL_TOTAL_TIMEOUT = 10.0
 COMMAND_TIMEOUT = 8.0
 CONTROL_TOTAL_TIMEOUT = 12.0
 POSTER_TIMEOUT = 3.0
+POSTER_TOTAL_TIMEOUT = 6.0
+
+# 180px tall is ~2x the rendered thumbnail on a HiDPI bar. Kodi hands out art
+# URLs with Format=original; appending maxHeight fetches a scaled copy.
+POSTER_MAX_HEIGHT = 180
 
 # A JSON-RPC reply is a few hundred bytes to a few KB; refuse anything larger
 # before parsing so a hostile endpoint cannot exhaust memory.
@@ -777,6 +782,80 @@ def _prune_poster_cache(cache_dir):
             pass
 
 
+def poster_url_from_item(item):
+    """Unwrapped http(s) poster candidate URL from Kodi item art, or "".
+
+    Kodi wraps every art path in its own `image://` proxy with the real location
+    percent-encoded inside, e.g.
+        image://http%3a%2f%2fhost%2fItems%2f<id>%2fImages%2fPrimary%2f0/
+    so it has to be unwrapped before anything but Kodi can fetch it.
+
+    `poster` is preferred over `thumb`: for an episode Kodi's `poster` is the
+    SERIES poster while `thumb` is a still from that episode.
+
+    Only http(s) survives. Local paths, `smb://`, or bare `DefaultVideo.png`
+    return "" so the panel shows no thumbnail rather than a broken one.
+    """
+    art = item.get("art") or {}
+    raw = art.get("poster") or art.get("thumb") or item.get("thumbnail") or ""
+    url = str(raw).strip()
+
+    if url.startswith("image://"):
+        url = url[len("image://"):]
+    # Trailing slash is Kodi's, added outside the encoding — strip before
+    # decoding or it becomes part of the query string.
+    url = urllib.parse.unquote(url.rstrip("/")).strip()
+
+    if not url.lower().startswith(("http://", "https://")):
+        return ""
+
+    # Media-server image routes honour maxHeight even alongside Format=original.
+    # Guarded on /Images/ so non-matching sources pass through untouched.
+    if "/Images/" in url and "maxHeight=" not in url:
+        sep = "&" if "?" in url else "?"
+        url = "%s%smaxHeight=%d" % (url, sep, POSTER_MAX_HEIGHT)
+
+    return url
+
+
+def poster_key(poster_url):
+    """Stable 32-hex-char cache key for an unwrapped poster URL."""
+    return hashlib.sha256(poster_url.encode("utf-8")).hexdigest()[:32]
+
+
+def cached_poster(
+    ctl,
+    poster_url,
+    stream_url=None,
+    max_bytes=MAX_POSTER_BYTES,
+    cache_dir=None,
+):
+    """Validate `poster_url` against destination policy (without network I/O)
+    and check the local poster cache. Returns `(key, local_file_uri_or_empty)`."""
+    _poster_policy(poster_url, ctl, stream_url=stream_url)
+    key = poster_key(poster_url)
+    target_dir = cache_dir or _default_poster_cache_dir()
+    uid = os.getuid()
+    p = pathlib.Path(target_dir)
+    parent = p.parent
+    if parent.name == "omarchy-kodi":
+        try:
+            pst = os.lstat(parent)
+        except OSError:
+            return (key, "")
+        if not stat.S_ISDIR(pst.st_mode) or pst.st_uid != uid:
+            return (key, "")
+    try:
+        st = os.lstat(target_dir)
+    except OSError:
+        return (key, "")
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+        return (key, "")
+    resolved_cache_dir = str(p.resolve())
+    cached = _lookup_cached_poster(resolved_cache_dir, key, max_bytes=max_bytes)
+    return (key, cached or "")
+
+
 def fetch_poster(
     ctl,
     poster_url,
@@ -794,7 +873,7 @@ def fetch_poster(
     )
 
     resolved_cache_dir = _ensure_private_dir(cache_dir or _default_poster_cache_dir())
-    key = hashlib.sha256(poster_url.encode("utf-8")).hexdigest()[:32]
+    key = poster_key(poster_url)
     cached = _lookup_cached_poster(resolved_cache_dir, key, max_bytes=max_bytes)
     if cached is not None:
         return cached

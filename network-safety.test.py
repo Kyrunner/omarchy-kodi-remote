@@ -30,6 +30,7 @@ from urllib.parse import quote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import artwork  # noqa: E402
 import kodi  # noqa: E402
 import poll  # noqa: E402
 
@@ -45,6 +46,10 @@ TINY_PNG = (
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     mode = "ok"
+    rpc_item = None
+    rpc_volume = 65
+    rpc_muted = False
+    rpc_paused = False
     seen_auth = []
     seen_poster_paths = []
     seen_poster_auth = []
@@ -56,10 +61,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _drain_body(self):
         n = int(self.headers.get("Content-Length") or 0)
         if n:
-            self.rfile.read(n)
+            return self.rfile.read(n)
+        return b""
 
     def do_POST(self):
-        self._drain_body()
+        raw_req = self._drain_body()
         if self.mode == "redirect":
             self.send_response(302)
             self.send_header("Location", "http://127.0.0.1:%d/jsonrpc" % CATCH_PORT)
@@ -114,7 +120,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         Handler.seen_auth.append(self.headers.get("Authorization", ""))
-        body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": []}).encode()
+        result = []
+        if self.mode == "playing":
+            try:
+                req_json = json.loads(raw_req.decode("utf-8") or "{}")
+            except Exception:
+                req_json = {}
+            method = req_json.get("method")
+            if method == "Player.GetActivePlayers":
+                result = [{"playerid": 1, "type": "video"}]
+            elif method == "Player.GetItem":
+                result = {"item": dict(Handler.rpc_item or {})}
+            elif method == "Player.GetProperties":
+                result = {
+                    "speed": 0 if Handler.rpc_paused else 1,
+                    "time": {"hours": 0, "minutes": 5, "seconds": 12},
+                    "totaltime": {"hours": 1, "minutes": 30, "seconds": 0},
+                }
+            elif method == "Application.GetProperties":
+                result = {"volume": Handler.rpc_volume, "muted": Handler.rpc_muted}
+            elif method == "Settings.GetSettingValue":
+                result = {"value": False}
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -310,6 +337,10 @@ def tearDownModule():
 class KodiNetworkSafety(unittest.TestCase):
     def setUp(self):
         Handler.mode = "ok"
+        Handler.rpc_item = None
+        Handler.rpc_volume = 65
+        Handler.rpc_muted = False
+        Handler.rpc_paused = False
         Handler.slow_interval = 0.08
         Handler.slow_ticks = 40
         Handler.seen_auth.clear()
@@ -614,18 +645,181 @@ class KodiNetworkSafety(unittest.TestCase):
             self.assertIn("unsupported poster format", str(cm.exception))
         self.assertEqual(os.listdir(self.cache_dir), [])
 
-    def test_poll_poster_returns_local_file_and_degrades_on_disallowed_url(self):
+    def test_poll_poster_state_never_fetches_network_and_degrades_disallowed(self):
         ctl = {"url": BASE, "user": "u", "password": "p"}
         orig_env = os.environ.get("OMARCHY_KODI_CACHE_DIR")
         os.environ["OMARCHY_KODI_CACHE_DIR"] = self.cache_dir
         try:
             wrapped_ok = "image://%s/" % quote("%s/Items/1/Images/Primary/0" % BASE, safe="")
-            local_uri = poll._poster(ctl, {"art": {"poster": wrapped_ok}})
-            self.assertTrue(local_uri.startswith("file:///"), local_uri)
-            self.assertFalse(local_uri.startswith(("http://", "https://")))
+            uri, key, pending = poll._poster_state(ctl, {"art": {"poster": wrapped_ok}})
+            self.assertEqual(uri, "")
+            self.assertEqual(len(key), 32)
+            self.assertTrue(pending)
+            self.assertEqual(Handler.seen_poster_paths, [])
 
             wrapped_bad = "image://%s/" % quote("https://evil.example.com/tracker.png", safe="")
-            self.assertEqual(poll._poster(ctl, {"art": {"poster": wrapped_bad}}), "")
+            self.assertEqual(
+                poll._poster_state(ctl, {"art": {"poster": wrapped_bad}}),
+                ("", "", False),
+            )
+            self.assertEqual(Handler.seen_poster_paths, [])
+        finally:
+            if orig_env is None:
+                os.environ.pop("OMARCHY_KODI_CACHE_DIR", None)
+            else:
+                os.environ["OMARCHY_KODI_CACHE_DIR"] = orig_env
+
+    def test_poll_publishes_playback_and_volume_without_waiting_for_slow_artwork(self):
+        Handler.mode = "playing"
+        Handler.rpc_volume = 42
+        Handler.rpc_muted = True
+        Handler.rpc_paused = True
+        Handler.slow_interval = 0.15
+        Handler.rpc_item = {
+            "title": "Example Film",
+            "year": 1968,
+            "file": "%s/Videos/1/stream.mkv?ApiKey=secret-test-key" % BASE,
+            "art": {
+                "poster": "image://%s/" % quote("%s/poster/slow" % BASE, safe=""),
+            },
+        }
+        cfg_path = os.path.join(self.tmp.name, "config.json")
+        with open(cfg_path, "w") as fh:
+            json.dump({"url": BASE, "user": "u", "password": "p"}, fh)
+        os.chmod(cfg_path, 0o600)
+
+        env = os.environ.copy()
+        env["OMARCHY_KODI_CONFIG"] = cfg_path
+        env["OMARCHY_KODI_CACHE_DIR"] = self.cache_dir
+
+        start = time.monotonic()
+        proc = subprocess.run(
+            ["bash", os.path.join(HERE, "backend.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        elapsed = time.monotonic() - start
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertLess(elapsed, 1.0, "poll waited on slow artwork: %.2fs" % elapsed)
+        self.assertEqual(Handler.seen_poster_paths, [])
+        self.assertNotIn("secret-test-key", proc.stdout)
+        self.assertNotIn("http://", proc.stdout)
+
+        data = json.loads(proc.stdout.strip())
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["volume"], 42)
+        self.assertTrue(data["muted"])
+        self.assertEqual(len(data["players"]), 1)
+        p = data["players"][0]
+        self.assertEqual(p["title"], "Example Film")
+        self.assertTrue(p["paused"])
+        self.assertEqual(p["poster_url"], "")
+        self.assertTrue(p["poster_pending"])
+        self.assertEqual(len(p["poster_key"]), 32)
+
+    def test_artwork_worker_caches_poster_for_subsequent_polls_independently(self):
+        Handler.mode = "playing"
+        Handler.rpc_volume = 77
+        Handler.rpc_muted = False
+        Handler.rpc_paused = False
+        Handler.rpc_item = {
+            "title": "Example Film",
+            "year": 1968,
+            "file": "%s/Videos/1/stream.mkv?ApiKey=secret-test-key" % BASE,
+            "art": {
+                "poster": "image://%s/" % quote("%s/Items/1/Images/Primary/0" % BASE, safe=""),
+            },
+        }
+        cfg_path = os.path.join(self.tmp.name, "config.json")
+        with open(cfg_path, "w") as fh:
+            json.dump({"url": BASE, "user": "u", "password": "p"}, fh)
+        os.chmod(cfg_path, 0o600)
+
+        env = os.environ.copy()
+        env["OMARCHY_KODI_CONFIG"] = cfg_path
+        env["OMARCHY_KODI_CACHE_DIR"] = self.cache_dir
+
+        # 1. Initial poll publishes playback/volume immediately with zero poster fetches.
+        poll1 = subprocess.run(
+            ["bash", os.path.join(HERE, "backend.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(poll1.returncode, 0, poll1.stderr)
+        d1 = json.loads(poll1.stdout.strip())
+        self.assertTrue(d1["ok"])
+        self.assertEqual(d1["players"][0]["poster_url"], "")
+        self.assertTrue(d1["players"][0]["poster_pending"])
+        key = d1["players"][0]["poster_key"]
+        self.assertEqual(Handler.seen_poster_paths, [])
+
+        # 2. Separate bounded artwork worker fetches, verifies, and caches locally.
+        art_proc = subprocess.run(
+            ["bash", os.path.join(HERE, "backend.sh"), "artwork"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(art_proc.returncode, 0, art_proc.stderr)
+        self.assertNotIn("secret-test-key", art_proc.stdout)
+        self.assertNotIn("http://", art_proc.stdout)
+        art_data = json.loads(art_proc.stdout.strip())
+        self.assertTrue(art_data["ok"])
+        self.assertIn(key, art_data["posters"])
+        local_uri = art_data["posters"][key]
+        self.assertTrue(local_uri.startswith("file:///"), local_uri)
+        self.assertEqual(Handler.seen_poster_auth, [""])
+        self.assertEqual(len(Handler.seen_poster_paths), 1)
+
+        # 3. Subsequent poll hits the local cache directly with zero poster network I/O.
+        poll2 = subprocess.run(
+            ["bash", os.path.join(HERE, "backend.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(poll2.returncode, 0, poll2.stderr)
+        d2 = json.loads(poll2.stdout.strip())
+        self.assertEqual(d2["players"][0]["poster_url"], local_uri)
+        self.assertFalse(d2["players"][0]["poster_pending"])
+        self.assertEqual(len(Handler.seen_poster_paths), 1)
+
+    def test_artwork_worker_bounds_slow_and_refuses_disallowed_posters(self):
+        ctl = {"url": BASE, "user": "u", "password": "p"}
+        orig_env = os.environ.get("OMARCHY_KODI_CACHE_DIR")
+        os.environ["OMARCHY_KODI_CACHE_DIR"] = self.cache_dir
+        try:
+            Handler.mode = "playing"
+            Handler.slow_interval = 0.08
+            Handler.rpc_item = {
+                "title": "Example Film",
+                "art": {
+                    "poster": "image://%s/" % quote("%s/poster/slow" % BASE, safe=""),
+                },
+            }
+            start = time.monotonic()
+            posters = artwork.fetch_active_posters(ctl, deadline=time.monotonic() + 0.45)
+            elapsed = time.monotonic() - start
+            self.assertEqual(posters, {})
+            self.assertLess(elapsed, 1.5, "artwork worker escaped deadline: %.2fs" % elapsed)
+
+            Handler.seen_poster_paths.clear()
+            Handler.rpc_item = {
+                "title": "Example Film",
+                "art": {
+                    "poster": "image://%s/" % quote("https://evil.example.com/tracker.png", safe=""),
+                },
+            }
+            self.assertEqual(
+                artwork.fetch_active_posters(ctl, deadline=time.monotonic() + 2.0), {}
+            )
+            self.assertEqual(Handler.seen_poster_paths, [])
         finally:
             if orig_env is None:
                 os.environ.pop("OMARCHY_KODI_CACHE_DIR", None)
@@ -639,6 +833,18 @@ class KodiNetworkSafety(unittest.TestCase):
         self.assertIn('u.indexOf("file:///") === 0', qml)
         self.assertIn("root.safePosterUrl(modelData.poster_url)", qml)
         self.assertNotIn("source: modelData.poster_url", qml)
+
+    def test_kodi_service_qml_decouples_artwork_and_queues_post_control_refresh(self):
+        with open(os.path.join(HERE, "KodiService.qml")) as fh:
+            qml = fh.read()
+        self.assertIn('import "PollState.js" as PollState', qml)
+        self.assertIn('"/backend.sh", "artwork"', qml)
+        self.assertIn('svc.requestPoll("settle")', qml)
+        self.assertIn("PollState.pollExited(", qml)
+        self.assertIn("PollState.pollStreamFinished(", qml)
+        self.assertIn("PollState.artworkExited(", qml)
+        self.assertIn("PollState.artworkStreamFinished(", qml)
+        self.assertNotIn("if (!poll.running) poll.running = true", qml.split("function refresh")[1].split("function control")[0])
 
 
 if __name__ == "__main__":

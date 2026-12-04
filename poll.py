@@ -15,14 +15,11 @@ needs.
 import json
 import sys
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 import kodi
 
-# 180px tall is ~2x the rendered thumbnail on a HiDPI bar. Kodi hands out art URLs
-# with Format=original, which on this library is a 249KB poster; appending maxHeight
-# gets the same image at 23KB and Jellyfin caches the scaled copy. Verified 2026-08-13.
-POSTER_MAX_HEIGHT = 180
+POSTER_MAX_HEIGHT = kodi.POSTER_MAX_HEIGHT
 
 # Kodi reports -1 for "not applicable" on season/episode rather than omitting
 # them, and 0 for an unknown year, so both need a sentinel check rather than a
@@ -55,65 +52,33 @@ def _source(file_url):
 
 
 def _poster_url(item):
-    """Unwrapped http(s) poster candidate URL from Kodi item art, or "".
-
-    Kodi wraps every art path in its own `image://` proxy with the real location
-    percent-encoded inside, e.g.
-        image://http%3a%2f%2fhost%2fItems%2f<id>%2fImages%2fPrimary%2f0/
-    so it has to be unwrapped before anything but Kodi can fetch it.
-
-    `poster` is preferred over `thumb`: for an episode Kodi's `poster` is the SERIES
-    poster while `thumb` is a still from that episode, and a series poster is what
-    "poster artwork" means for TV — tall, recognisable, the same all season.
-
-    Only http(s) survives. A Kodi playing local files reports art as `/storage/...`,
-    `smb://` or a bare `DefaultVideo.png`; those return "" and the panel shows no
-    thumbnail rather than a broken one.
-    """
-    art = item.get("art") or {}
-    raw = art.get("poster") or art.get("thumb") or item.get("thumbnail") or ""
-    url = str(raw).strip()
-
-    if url.startswith("image://"):
-        url = url[len("image://"):]
-    # Trailing slash is Kodi's, added outside the encoding — strip before decoding
-    # or it becomes part of the query string.
-    url = unquote(url.rstrip("/")).strip()
-
-    if not url.lower().startswith(("http://", "https://")):
-        return ""
-
-    # Jellyfin's image route honours maxHeight even alongside Format=original.
-    # Guarded on the route so a non-Jellyfin source is left exactly as Kodi gave it.
-    if "/Images/" in url and "maxHeight=" not in url:
-        sep = "&" if "?" in url else "?"
-        url = "%s%smaxHeight=%d" % (url, sep, POSTER_MAX_HEIGHT)
-
-    return url
+    """Unwrapped http(s) poster candidate URL from Kodi item art, or ""."""
+    return kodi.poster_url_from_item(item)
 
 
-def _poster(ctl, item, deadline=None):
-    """Validated, byte- and time-capped local file:/// poster URI, or "".
+def _poster_state(ctl, item):
+    """Return (local_file_uri, poster_key, poster_pending) with zero network I/O.
 
-    Fetches the poster through kodi.fetch_poster() under the same destination,
-    redirect, size, and whole-request deadline safeguards as JSON-RPC so Qt's
-    Image loader never initiates arbitrary HTTP(S) requests. A refused, slow,
-    oversized, or non-image poster degrades cleanly to "" without failing the
-    rest of the poll.
+    Poll publishes playback and volume state immediately rather than waiting on
+    optional artwork downloads. Cached local posters are returned immediately;
+    an uncached allowed candidate is marked pending for the separate bounded
+    artwork worker (`artwork.py`), while disallowed or non-http(s) art degrades
+    cleanly to empty.
     """
     url = _poster_url(item)
     if not url:
-        return ""
+        return ("", "", False)
     try:
-        return kodi.fetch_poster(
+        key, cached_uri = kodi.cached_poster(
             ctl,
             url,
             stream_url=item.get("file"),
-            timeout=kodi.POSTER_TIMEOUT,
-            deadline=deadline,
         )
     except Exception:
-        return ""
+        return ("", "", False)
+    if cached_uri:
+        return (cached_uri, key, False)
+    return ("", key, True)
 
 
 def _subtitle(item):
@@ -175,6 +140,8 @@ def describe(ctl, player, deadline=None):
     # the other way round would show nothing for exactly the common case.
     title = str(item.get("title") or "").strip() or str(item.get("label") or "").strip()
 
+    poster_uri, poster_key, poster_pending = _poster_state(ctl, item)
+
     return {
         "playerid": pid,
         "type": str(player.get("type") or ""),
@@ -186,7 +153,9 @@ def describe(ctl, player, deadline=None):
         # paused and must not render as such.
         "paused": int(props.get("speed") or 0) == 0,
         "source": _source(item.get("file")),
-        "poster_url": _poster(ctl, item, deadline=deadline),
+        "poster_url": poster_uri,
+        "poster_key": poster_key,
+        "poster_pending": poster_pending,
     }
 
 
