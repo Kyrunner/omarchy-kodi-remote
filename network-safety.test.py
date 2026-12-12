@@ -564,6 +564,26 @@ class KodiNetworkSafety(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_remote_uses_only_the_validated_base_url(self):
+        cfg = pathlib.Path(self.tmp.name) / "config.json"
+        for url, expected in (
+            ("http://kodi.local:8080", "http://kodi.local:8080/#remote"),
+            ("https://example.org:8443/kodi/", "https://example.org:8443/kodi/#remote"),
+            ("https://user:secret@example.org", ""),
+            ("https://example.org/?token=secret", ""),
+            ("file:///tmp/remote", ""),
+        ):
+            with self.subTest(url=url):
+                cfg.write_text(json.dumps({"url": url, "user": "test", "password": "secret"}))
+                result = subprocess.run(
+                    [sys.executable, "-B", os.path.join(HERE, "remote.py")],
+                    env=dict(os.environ, OMARCHY_KODI_CONFIG=str(cfg)),
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 0 if expected else 1)
+                self.assertEqual(result.stdout.strip(), expected)
+                self.assertEqual(result.stderr, "")
+
     def test_loopback_http_works(self):
         ctl = {"url": BASE, "user": "u", "password": "p"}
         res = kodi.rpc(ctl, "Player.GetActivePlayers", timeout=2)

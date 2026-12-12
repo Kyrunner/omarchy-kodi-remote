@@ -12,6 +12,9 @@ of every boot fails. While a poll is failing the widget retries every **5s** and
 reports a fault only after **45s of continuous failure**, and one success resets that clock. So a
 boot is quiet, a network blip is quiet, and a genuinely dead Kodi still speaks up within a minute.
 
+Click the Kodi logo in the popup header to open the Chorus2 web remote in your browser.
+The shortcut appends `/#remote` to the configured Kodi URL. Sign in through the browser if prompted.
+
 ## Configure
 
 `~/.config/omarchy-kodi/config.json`, mode 600:

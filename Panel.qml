@@ -95,6 +95,7 @@ Panel {
 
   KodiService {
     id: kodi
+    onRemoteOpened: root.close()
     refreshIntervalSec: (root.settings && root.settings.refreshIntervalSec) ? root.settings.refreshIntervalSec : 5
   }
 
@@ -191,6 +192,20 @@ Panel {
               sourceSize.height: 40
               fillMode: Image.PreserveAspectFit
               smooth: true
+
+              MouseArea {
+                id: remoteLink
+                anchors.fill: parent
+                enabled: kodi.canOpenRemote
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: kodi.openRemote()
+
+                PanelToolTip {
+                  visible: remoteLink.enabled && remoteLink.containsMouse
+                  text: "Open Kodi web remote"
+                }
+              }
             }
             Text {
               textFormat: Text.PlainText
