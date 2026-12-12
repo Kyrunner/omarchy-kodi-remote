@@ -54,6 +54,31 @@ Item {
   // Named `coord`, NOT `state` (Item.state is a built-in QML property).
   property var coord: PollState.initialState()
 
+  // Resolve the browser destination only on click, outside the playback poll.
+  readonly property bool canOpenRemote: !remote.running && error !== "starting"
+                                        && error !== "not configured" && error !== "bad config"
+  signal remoteOpened()
+
+  function openRemote() {
+    if (!canOpenRemote) return
+    actionError = ""
+    remote.running = true
+  }
+
+  Process {
+    id: remote
+    command: ["python3", "-B", svc.pluginDir + "/remote.py"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        const url = this.text.trim()
+        if (/^https?:\/\//i.test(url) && Qt.openUrlExternally(url))
+          svc.remoteOpened()
+        else
+          svc.actionError = "could not open Kodi web remote"
+      }
+    }
+  }
+
   Process {
     id: poll
     command: ["bash", svc.pluginDir + "/backend.sh"]
